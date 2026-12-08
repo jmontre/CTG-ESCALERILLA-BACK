@@ -12,6 +12,8 @@ import {
 } from '@nestjs/common';
 import { MasterService } from './master.service';
 import { ReplacePlayoffPlayerDto } from './dto/replace-playoff-player.dto';
+import { ReplaceGroupPlayerDto } from './dto/replace-group-player.dto';
+import { UpdateMasterDatesDto } from './dto/update-master-dates.dto';
 import { Admin } from '../auth/admin.decorator';
 
 @Controller('master')
@@ -126,6 +128,31 @@ export class MasterController {
       body.old_player_id,
       body.new_player_id,
     );
+  }
+
+  /**
+   * PATCH /master/groups/:id/replace-player
+   * Reemplazar a un jugador del round robin ya comenzado (admin). Sus partidos
+   * jugados quedan; los pendientes pasan al reemplazante.
+   */
+  @Admin()
+  @Patch('groups/:id/replace-player')
+  replaceGroupPlayer(
+    @Param('id') id: string,
+    @Body() body: ReplaceGroupPlayerDto,
+  ) {
+    return this.masterService.replaceGroupPlayer(
+      id,
+      body.old_player_id,
+      body.new_player_id,
+    );
+  }
+
+  /** PATCH /master/:id/dates — cambiar fechas de un cuadro ya generado (admin). */
+  @Admin()
+  @Patch(':id/dates')
+  updateDates(@Param('id') id: string, @Body() body: UpdateMasterDatesDto) {
+    return this.masterService.updateDates(id, body);
   }
 
   @Admin()

@@ -1140,6 +1140,217 @@ export class MasterService {
     });
   }
 
+  /**
+   * Reemplaza a un jugador del round robin ya comenzado (admin). Es lo que
+   * hace la comisión cuando alguien se retira a mitad de grupo y entra otro.
+   *
+   * - Los partidos que el que sale YA jugó quedan tal cual, con su nombre: el
+   *   rival se ganó ese partido y el historial tiene que decir contra quién.
+   * - El reemplazante toma su fila de la tabla del grupo CON el récord que
+   *   traía (es el mismo cupo del grupo, no un jugador nuevo con 0-0), y pasa a
+   *   jugar los partidos pendientes, donde puede fijar fecha, reservar cancha e
+   *   ingresar resultados como cualquiera.
+   * - Reservas de esos partidos: si la hizo quien sale, se cancela y la fecha
+   *   se libera; si la hizo el rival, se mantiene con el nombre nuevo.
+   */
+  async replaceGroupPlayer(
+    groupId: string,
+    oldPlayerId: string,
+    newPlayerId: string,
+  ) {
+    const group = await this.prisma.masterGroup.findUnique({
+      where: { id: groupId },
+      include: {
+        season: true,
+        players: true,
+        matches: { include: { player1: true, player2: true } },
+      },
+    });
+    if (!group) throw new NotFoundException('Grupo no encontrado');
+    if (group.season.status !== 'active')
+      throw new BadRequestException(
+        'Solo se puede reemplazar durante el round robin.',
+      );
+
+    const slot = group.players.find((gp) => gp.player_id === oldPlayerId);
+    if (!slot)
+      throw new BadRequestException(
+        'El jugador a reemplazar no está en este grupo.',
+      );
+    if (oldPlayerId === newPlayerId)
+      throw new BadRequestException('Elige a otro jugador como reemplazante.');
+
+    const outgoingMatches = group.matches.filter(
+      (m) =>
+        m.round === 'group' &&
+        (m.player1_id === oldPlayerId || m.player2_id === oldPlayerId),
+    );
+    const remaining = outgoingMatches.filter((m) => m.status !== 'completed');
+    if (remaining.length === 0)
+      throw new BadRequestException(
+        'Ese jugador ya jugó todos sus partidos del grupo: no hay nada que reemplazar.',
+      );
+    const blocked = remaining.find(
+      (m) =>
+        m.status !== 'pending' ||
+        m.player1_result !== null ||
+        m.player2_result !== null,
+    );
+    if (blocked)
+      throw new BadRequestException(
+        `El partido ${blocked.player1.name} vs ${blocked.player2.name} ya tiene un resultado ingresado o está en disputa: resuélvelo antes de reemplazar.`,
+      );
+
+    const newPlayer = await this.prisma.player.findUnique({
+      where: { id: newPlayerId },
+    });
+    if (!newPlayer || newPlayer.deactivated_at)
+      throw new BadRequestException('Jugador reemplazante no encontrado.');
+
+    // No puede estar jugando ya el Master de esta temporada: ni en un grupo ni
+    // con un partido por jugar. Quien quedó fuera en el playoff sí puede.
+    const inGroup = await this.prisma.masterGroupPlayer.findFirst({
+      where: {
+        player_id: newPlayerId,
+        group: { season: { season_id: group.season.season_id } },
+      },
+    });
+    const openMatch = await this.prisma.masterMatch.findFirst({
+      where: {
+        season: { season_id: group.season.season_id },
+        status: { not: 'completed' },
+        OR: [{ player1_id: newPlayerId }, { player2_id: newPlayerId }],
+      },
+    });
+    if (inGroup || openMatch)
+      throw new BadRequestException(
+        `${newPlayer.name} ya está jugando el Master de esta temporada.`,
+      );
+
+    const outgoing =
+      remaining[0].player1_id === oldPlayerId
+        ? remaining[0].player1
+        : remaining[0].player2;
+    const remainingIds = remaining.map((m) => m.id);
+    const reservations = await this.prisma.reservation.findMany({
+      where: { master_match_id: { in: remainingIds }, status: 'active' },
+    });
+    const cancelledMatchIds = new Set(
+      reservations
+        .filter((r) => r.player_id === oldPlayerId)
+        .map((r) => r.master_match_id),
+    );
+
+    await this.prisma.$transaction([
+      this.prisma.masterGroupPlayer.update({
+        where: { id: slot.id },
+        data: { player_id: newPlayerId },
+      }),
+      ...remaining.map((m) =>
+        this.prisma.masterMatch.update({
+          where: { id: m.id },
+          data: {
+            ...(m.player1_id === oldPlayerId
+              ? { player1_id: newPlayerId }
+              : { player2_id: newPlayerId }),
+            ...(cancelledMatchIds.has(m.id) ? { scheduled_date: null } : {}),
+          },
+        }),
+      ),
+      ...reservations.map((r) =>
+        r.player_id === oldPlayerId
+          ? this.prisma.reservation.update({
+              where: { id: r.id },
+              data: {
+                status: 'cancelled',
+                cancelled_at: new Date(),
+                cancel_reason: 'Cambio de jugador en el Master',
+              },
+            })
+          : this.prisma.reservation.update({
+              where: { id: r.id },
+              data: { partner_name: newPlayer.name },
+            }),
+      ),
+    ]);
+
+    const rivals = remaining.map((m) => ({
+      rival: m.player1_id === oldPlayerId ? m.player2 : m.player1,
+      cancelled: cancelledMatchIds.has(m.id),
+    }));
+    const category = group.season.category;
+    this.notifyAsync(async () => {
+      await this.sendWsp(
+        newPlayer.phone,
+        `🏆 *Master CTG — Categoría ${category}*\n\n` +
+          `Entras al round robin (${group.name}) en reemplazo de ${outgoing.name}.\n\n` +
+          `⚔️ Tus partidos: ${rivals.map((r) => `*${r.rival.name}*`).join(', ')}\n\n` +
+          `Coordina las fechas e ingresa los resultados en la app.`,
+      );
+      for (const { rival, cancelled } of rivals) {
+        await this.sleep(500);
+        await this.sendWsp(
+          rival.phone,
+          `🏆 *Master CTG — Categoría ${category}*\n\n` +
+            `Cambio de rival en el round robin: ${outgoing.name} no sigue.\n\n` +
+            `⚔️ Tu nuevo rival: *${newPlayer.name}*` +
+            (cancelled
+              ? `\n\nLa reserva de cancha se canceló: hay que volver a agendar.`
+              : ''),
+        );
+      }
+    });
+
+    return {
+      message: `${newPlayer.name} reemplaza a ${outgoing.name} en el ${group.name}.`,
+      replaced_matches: remaining.length,
+      kept_matches: outgoingMatches.length - remaining.length,
+      cancelled_reservations: cancelledMatchIds.size,
+    };
+  }
+
+  /**
+   * Cambia las fechas de un cuadro ya generado (admin). Llegan como
+   * `YYYY-MM-DD` y se guardan a medianoche UTC, igual que al generar.
+   */
+  async updateDates(
+    masterSeasonId: string,
+    dates: {
+      round_robin_start?: string;
+      round_robin_end?: string;
+      final_date?: string;
+    },
+  ) {
+    const season = await this.prisma.masterSeason.findUnique({
+      where: { id: masterSeasonId },
+    });
+    if (!season) throw new NotFoundException('Torneo no encontrado');
+
+    const toDay = (s?: string) =>
+      s ? new Date(`${s}T00:00:00.000Z`) : undefined;
+    const data = {
+      round_robin_start: toDay(dates.round_robin_start),
+      round_robin_end: toDay(dates.round_robin_end),
+      final_date: toDay(dates.final_date),
+    };
+    const start = data.round_robin_start ?? season.round_robin_start;
+    const end = data.round_robin_end ?? season.round_robin_end;
+    const final = data.final_date ?? season.final_date;
+    if (start && end && end < start)
+      throw new BadRequestException(
+        'El fin del round robin no puede ser antes de su inicio.',
+      );
+    if (end && final && final < end)
+      throw new BadRequestException(
+        'La final no puede ser antes del fin del round robin.',
+      );
+
+    return this.prisma.masterSeason.update({
+      where: { id: masterSeasonId },
+      data,
+    });
+  }
+
   private async checkAndGenerateSemifinals(seasonId: string) {
     const season = await this.prisma.masterSeason.findUnique({
       where: { id: seasonId },
