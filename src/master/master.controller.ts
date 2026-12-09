@@ -132,8 +132,9 @@ export class MasterController {
    */
   @Admin()
   @Delete('matches/:id/result')
-  clearResult(@Param('id') id: string) {
-    return this.masterService.clearResult(id);
+  clearResult(@Param('id') id: string, @Query('player') player?: string) {
+    // Con ?player=<id> borra solo lo que ingresó ese jugador.
+    return this.masterService.clearResult(id, player || undefined);
   }
 
   /**
