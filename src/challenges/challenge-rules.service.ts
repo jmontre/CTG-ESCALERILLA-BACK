@@ -1,7 +1,7 @@
 import { Injectable, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../prisma/prisma.service';
 import { LadderService } from '../ladder/ladder.service';
-import { Player } from '@prisma/client';
+import { Player, Prisma } from '@prisma/client';
 import { add } from 'date-fns';
 import {
   getLevel,
@@ -322,6 +322,271 @@ export class ChallengeRulesService {
     console.log(
       `✅ Corrimiento: ${winner.name} (${oldWinnerPosition} → ${targetPosition})`,
     );
+  }
+
+  /**
+   * Busca el movimiento de escalerilla que dejó el resultado de un desafío
+   * completado y dice si todavía se puede deshacer tal cual.
+   *
+   * `processWin` deja una fila `challenge_won` para el ganador (W → L) y una
+   * `challenge_lost` para cada uno de los que bajó (de L..W-1 a L+1..W). El
+   * movimiento se puede deshacer exacto solo si el tramo L..W sigue como lo
+   * dejó: el ganador en L, los mismos jugadores en L+1..W, y ninguno de ellos
+   * se volvió a mover después. Si hubo otro partido, una baja o un
+   * reordenamiento en medio, deshacerlo a ciegas desordenaría ese otro cambio.
+   *
+   * Devuelve:
+   *  · `{ kind: 'none' }` — el resultado no movió a nadie (el ganador ya estaba adelante).
+   *  · `{ kind: 'swap', ... , clean }` — el corrimiento, y si se puede deshacer.
+   *  · `{ kind: 'entry', clean }` — partido de ingreso.
+   */
+  async findWinMovement(challenge: {
+    id: string;
+    type?: string | null;
+    challenger_id: string;
+    challenged_id: string;
+    winner_id: string | null;
+    created_at: Date;
+    resolved_at: Date | null;
+    played_at?: Date | null;
+  }): Promise<
+    | { kind: 'none' }
+    | { kind: 'entry'; clean: boolean; reason?: string }
+    | {
+        kind: 'swap';
+        from: number; // posición del ganador antes del partido (W)
+        to: number; // posición a la que subió (L)
+        clean: boolean;
+        reason?: string;
+        movedIds: string[]; // los que bajaron uno, en orden de su puesto actual (L+1..W)
+      }
+  > {
+    if (!challenge.winner_id) return { kind: 'none' };
+    const resolvedAt =
+      challenge.resolved_at ?? challenge.played_at ?? challenge.created_at;
+
+    if (challenge.type === 'entry') {
+      // El ingresante entró a la escalerilla con este partido. Deshacerlo es
+      // sacarlo (los de abajo suben uno) y devolverle el derecho. Solo si no
+      // jugó otro desafío desde entonces.
+      const later = await this.prisma.challenge.count({
+        where: {
+          id: { not: challenge.id },
+          created_at: { gt: challenge.created_at },
+          OR: [
+            { challenger_id: challenge.challenger_id },
+            { challenged_id: challenge.challenger_id },
+          ],
+        },
+      });
+      return later === 0
+        ? { kind: 'entry', clean: true }
+        : {
+            kind: 'entry',
+            clean: false,
+            reason:
+              'El jugador que ingresó ya jugó otros desafíos después de este partido.',
+          };
+    }
+
+    const winnerId = challenge.winner_id;
+    // La fila del corrimiento: el primer `challenge_won` del ganador desde
+    // que se resolvió el desafío (todos los flujos fijan `resolved_at` justo
+    // antes de `processWin`, también la corrección de ganador del admin). El
+    // tope de 10 minutos evita tomar la de un partido posterior cuando este
+    // no movió a nadie.
+    const won = await this.prisma.rankingHistory.findFirst({
+      where: {
+        player_id: winnerId,
+        reason: 'challenge_won',
+        created_at: {
+          gte: new Date(resolvedAt.getTime() - 60 * 1000),
+          lte: new Date(resolvedAt.getTime() + 10 * 60 * 1000),
+        },
+      },
+      orderBy: { created_at: 'asc' },
+    });
+    if (!won || won.old_position == null) return { kind: 'none' };
+
+    const from = won.old_position;
+    const to = won.position;
+    const notClean = (reason: string) => ({
+      kind: 'swap' as const,
+      from,
+      to,
+      clean: false,
+      reason,
+      movedIds: [],
+    });
+
+    const slice = await this.prisma.player.findMany({
+      where: { position: { gte: to, lte: from } },
+      orderBy: { position: 'asc' },
+      select: { id: true, name: true, position: true },
+    });
+    if (slice.length !== from - to + 1 || slice[0]?.id !== winnerId) {
+      return notClean(
+        'La escalerilla cambió desde ese partido (el ganador ya no está en el puesto que ganó).',
+      );
+    }
+
+    const moved = slice.slice(1);
+    const window = 60 * 1000;
+    const lostRows = await this.prisma.rankingHistory.findMany({
+      where: {
+        player_id: { in: moved.map((p) => p.id) },
+        reason: 'challenge_lost',
+        created_at: {
+          gte: new Date(won.created_at.getTime() - window),
+          lte: new Date(won.created_at.getTime() + window),
+        },
+      },
+    });
+    const allMatch = moved.every((p) =>
+      lostRows.some(
+        (r) =>
+          r.player_id === p.id &&
+          r.position === p.position &&
+          r.old_position === p.position! - 1,
+      ),
+    );
+    if (!allMatch) {
+      return notClean(
+        'La escalerilla cambió desde ese partido (los jugadores que bajaron ya no están donde quedaron).',
+      );
+    }
+
+    // Nadie del tramo se movió después (otro partido, baja, reordenamiento).
+    const lastOwnRow = Math.max(
+      won.created_at.getTime(),
+      ...lostRows.map((r) => r.created_at.getTime()),
+    );
+    const laterMoves = await this.prisma.rankingHistory.count({
+      where: {
+        player_id: { in: slice.map((p) => p.id) },
+        created_at: { gt: new Date(lastOwnRow) },
+      },
+    });
+    if (laterMoves > 0) {
+      return notClean(
+        'Alguno de los jugadores involucrados se movió en la escalerilla después de ese partido.',
+      );
+    }
+
+    return {
+      kind: 'swap',
+      from,
+      to,
+      clean: true,
+      movedIds: moved.map((p) => p.id),
+    };
+  }
+
+  /**
+   * Deshace el movimiento de escalerilla de un resultado (lo contrario de
+   * `processWin`): el ganador vuelve a su puesto de antes y los que había
+   * hecho bajar suben uno. Para el partido de ingreso, el ingresante sale de
+   * la escalerilla y recupera el derecho a jugarlo.
+   *
+   * Solo se llama con un movimiento `clean` (ver `findWinMovement`).
+   */
+  async revertWinMovement(
+    winnerId: string,
+    movement: Awaited<ReturnType<ChallengeRulesService['findWinMovement']>>,
+    entrantId?: string,
+  ): Promise<void> {
+    if (movement.kind === 'none') return;
+    if (!movement.clean)
+      throw new BadRequestException(
+        movement.reason ?? 'No se puede deshacer el movimiento',
+      );
+
+    if (movement.kind === 'entry') {
+      if (!entrantId) return;
+      const entrant = await this.prisma.player.findUnique({
+        where: { id: entrantId },
+        select: { position: true },
+      });
+      if (entrant?.position != null) {
+        await this.ladder.retire(entrantId, 'result_reverted');
+      }
+      await this.prisma.player.update({
+        where: { id: entrantId },
+        data: { entry_match_available: true },
+      });
+      return;
+    }
+
+    const { from, to, movedIds } = movement;
+    // Los que bajaron están hoy en to+1..from (ese es el orden de movedIds) y
+    // vuelven a to..from-1. Ascendente: cada uno entra al hueco que dejó el
+    // anterior, después de sacar al ganador al pivot 9999.
+    await this.prisma.$transaction([
+      this.prisma.rankingHistory.create({
+        data: {
+          player_id: winnerId,
+          old_position: to,
+          position: from,
+          reason: 'result_reverted',
+        },
+      }),
+      ...movedIds.map((id, i) =>
+        this.prisma.rankingHistory.create({
+          data: {
+            player_id: id,
+            old_position: to + 1 + i,
+            position: to + i,
+            reason: 'result_reverted',
+          },
+        }),
+      ),
+      this.prisma.player.update({
+        where: { id: winnerId },
+        data: { position: 9999 },
+      }),
+      ...movedIds.map((id, i) =>
+        this.prisma.player.update({
+          where: { id },
+          data: { position: to + i },
+        }),
+      ),
+      this.prisma.player.update({
+        where: { id: winnerId },
+        data: { position: from },
+      }),
+    ]);
+  }
+
+  /**
+   * Lo contrario de `updateStats` + `applyPostMatchStatus`: resta el partido
+   * de las estadísticas y quita la inmunidad/vulnerabilidad que dejó, si
+   * todavía corre.
+   */
+  async revertStats(winnerId: string, loserId: string) {
+    const now = new Date();
+    const players = await this.prisma.player.findMany({
+      where: { id: { in: [winnerId, loserId] } },
+      select: {
+        id: true,
+        wins: true,
+        losses: true,
+        total_matches: true,
+        immune_until: true,
+        vulnerable_until: true,
+      },
+    });
+    for (const p of players) {
+      const isWinner = p.id === winnerId;
+      const data: Prisma.PlayerUpdateInput = {};
+      if (p.total_matches > 0) data.total_matches = { decrement: 1 };
+      if (isWinner && p.wins > 0) data.wins = { decrement: 1 };
+      if (!isWinner && p.losses > 0) data.losses = { decrement: 1 };
+      if (isWinner && p.immune_until && p.immune_until > now)
+        data.immune_until = null;
+      if (!isWinner && p.vulnerable_until && p.vulnerable_until > now)
+        data.vulnerable_until = null;
+      await this.prisma.player.update({ where: { id: p.id }, data });
+    }
   }
 
   /**

@@ -4,6 +4,7 @@ import {
   BadRequestException,
   ConflictException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
 import { ChallengeRulesService } from './challenge-rules.service';
 import { NotificationsService } from '../notifications/notifications.service';
@@ -33,7 +34,12 @@ export class AdminChallengesService {
     });
   }
 
-  async resolveChallenge(challengeId: string, winnerId: string, score: string) {
+  async resolveChallenge(
+    challengeId: string,
+    winnerId: string,
+    score: string,
+    opts: { keepPositions?: boolean } = {},
+  ) {
     const challenge = await this.prisma.challenge.findUnique({
       where: { id: challengeId },
       include: { challenger: true, challenged: true },
@@ -48,17 +54,14 @@ export class AdminChallengesService {
         'El ganador debe ser uno de los jugadores del desafío',
       );
     }
-    // Ya completado ("Actualizar Resultado" en el panel, o el segundo clic de
-    // una resolución lenta): NO se vuelve a aplicar nada. Volver a correr
+    // Ya completado ("Editar resultado" en el panel, o el segundo clic de
+    // una resolución lenta): NO se vuelve a aplicar encima. Volver a correr
     // updateStats sumaba otra victoria y otra derrota cada vez — pasó 4 veces
-    // en una semana. Con el mismo ganador solo se corrige el marcador; darlo
-    // vuelta exigiría revertir estadísticas y posiciones del resultado anterior.
+    // en una semana. Con el mismo ganador solo se corrige el marcador; con
+    // otro ganador se deshace el resultado anterior y se aplica el nuevo.
     if (challenge.status === 'completed') {
       if (challenge.winner_id !== winnerId) {
-        throw new ConflictException(
-          'Este desafío ya está completado con otro ganador. Cambiarlo de ganador no se ' +
-            'aplica encima porque quedarían dos resultados contados. Anúlalo y vuelve a resolverlo.',
-        );
+        return this.changeWinner(challenge, winnerId, score, opts);
       }
       return this.prisma.challenge.update({
         where: { id: challengeId },
@@ -200,6 +203,255 @@ export class AdminChallengesService {
     });
 
     return updated;
+  }
+
+  /**
+   * Revisa si el movimiento de escalerilla de un resultado se puede deshacer.
+   * Si no (la escalerilla cambió después) y el admin no pidió dejar las
+   * posiciones como están, responde 409 con `code: 'LADDER_CHANGED'` para que
+   * el panel le pregunte.
+   */
+  private async movementOrConflict(
+    challenge: NonNullable<Awaited<ReturnType<typeof this.loadWithPlayers>>>,
+    keepPositions: boolean,
+  ) {
+    const movement = await this.rules.findWinMovement(challenge);
+    if (movement.kind !== 'none' && !movement.clean && !keepPositions) {
+      throw new ConflictException({
+        statusCode: 409,
+        code: 'LADDER_CHANGED',
+        message:
+          `${movement.reason} Las posiciones no se pueden devolver solas sin desordenar ` +
+          'esos otros cambios. Puedes seguir dejando las posiciones como están ' +
+          '(y corregirlas a mano en el editor de la escalerilla).',
+      });
+    }
+    return movement;
+  }
+
+  /** Puestos de ambos jugadores, para los avisos. */
+  private async positionsOf(ids: string[]) {
+    const players = await this.prisma.player.findMany({
+      where: { id: { in: ids } },
+      select: { id: true, name: true, position: true },
+    });
+    return new Map(players.map((p) => [p.id, p]));
+  }
+
+  /**
+   * Cambia el ganador de un desafío ya completado (el resultado se cargó al
+   * revés). Deshace el resultado anterior —posiciones, estadísticas,
+   * inmunidad/vulnerabilidad— y aplica el nuevo igual que el flujo normal.
+   */
+  private async changeWinner(
+    challenge: NonNullable<Awaited<ReturnType<typeof this.loadWithPlayers>>>,
+    winnerId: string,
+    score: string,
+    { keepPositions = false }: { keepPositions?: boolean },
+  ) {
+    const oldWinnerId = challenge.winner_id!;
+    const oldLoserId =
+      oldWinnerId === challenge.challenger_id
+        ? challenge.challenged_id
+        : challenge.challenger_id;
+    const loserId = oldWinnerId; // el nuevo perdedor es el ganador anterior
+
+    const movement = await this.movementOrConflict(challenge, keepPositions);
+
+    // Claim: solo una petición cambia el ganador (doble clic del admin).
+    const now = new Date();
+    const claimed = await this.prisma.challenge.updateMany({
+      where: { id: challenge.id, status: 'completed', winner_id: oldWinnerId },
+      data: { winner_id: winnerId, final_score: score, resolved_at: now },
+    });
+    if (claimed.count === 0) {
+      throw new ConflictException(
+        'Este resultado acaba de ser modificado por otra solicitud. Recarga el panel.',
+      );
+    }
+
+    if (!keepPositions) {
+      await this.rules.revertWinMovement(
+        oldWinnerId,
+        movement,
+        challenge.challenger_id,
+      );
+    }
+    await this.rules.revertStats(oldWinnerId, oldLoserId);
+
+    if (!keepPositions) {
+      await this.rules.processWin(challenge.id, winnerId, loserId);
+    }
+    await this.rules.applyPostMatchStatus(winnerId, loserId);
+    await this.rules.updateStats(winnerId, loserId);
+
+    const updated = await this.loadWithPlayers(challenge.id);
+    if (!updated) throw new NotFoundException('Desafío no encontrado');
+    const pos = await this.positionsOf([winnerId, loserId]);
+    const winner = pos.get(winnerId)!;
+    const loser = pos.get(loserId)!;
+
+    this.notifyAsync(async () => {
+      const groupId = process.env.WHATSAPP_GROUP_ID;
+      if (groupId) {
+        await whatsappService.sendGroupMessage(
+          groupId,
+          `🎾 *Escalerilla CTG — Resultado corregido*\n\n` +
+            `La comisión corrigió el partido ${winner.name} vs ${loser.name}.\n` +
+            `🏆 Ganó *${winner.name}* · 📊 Score: *${score}*\n\n` +
+            (keepPositions
+              ? `Las posiciones no cambiaron.`
+              : `📈 Posiciones:\n  • ${winner.name}: #${winner.position}\n  • ${loser.name}: #${loser.position}`),
+        );
+      }
+      for (const p of [winner, loser]) {
+        await this.notificationsService.create(p.id, {
+          type: 'result_confirmed',
+          title: 'Resultado corregido',
+          body:
+            `La comisión corrigió tu partido: ganó ${winner.name} (${score}).` +
+            (p.position != null ? ` Tu posición: #${p.position}.` : ''),
+          action_path: '/historial',
+        });
+      }
+    });
+
+    return updated;
+  }
+
+  /**
+   * Borra el resultado de un desafío (se cargó mal): el desafío vuelve a
+   * "por jugar" con los resultados vacíos, para que los jugadores lo vuelvan
+   * a ingresar. Si ya estaba completado, se deshace todo lo que hizo el
+   * resultado: posiciones, estadísticas, inmunidad y vulnerabilidad.
+   *
+   * El plazo para jugar se estira a 48 h si ya venció, o el cron lo vencería
+   * en la siguiente pasada y castigaría al desafiante por "no jugar".
+   */
+  async deleteResult(
+    challengeId: string,
+    { keepPositions = false }: { keepPositions?: boolean } = {},
+  ) {
+    const challenge = await this.loadWithPlayers(challengeId);
+    if (!challenge) throw new NotFoundException('Desafío no encontrado');
+
+    const hasPartialResult =
+      challenge.status === 'accepted' &&
+      (challenge.challenger_result != null ||
+        challenge.challenged_result != null);
+    if (
+      challenge.status !== 'completed' &&
+      challenge.status !== 'disputed' &&
+      !hasPartialResult
+    ) {
+      throw new BadRequestException(
+        'Este desafío no tiene un resultado ingresado que borrar.',
+      );
+    }
+    if (challenge.status === 'completed' && !challenge.winner_id) {
+      throw new BadRequestException('Este desafío no tiene ganador cargado.');
+    }
+
+    const wasCompleted = challenge.status === 'completed';
+    const movement = wasCompleted
+      ? await this.movementOrConflict(challenge, keepPositions)
+      : ({ kind: 'none' } as const);
+
+    const now = new Date();
+    const minDeadline = new Date(now.getTime() + 48 * 60 * 60 * 1000);
+    const playDeadline =
+      challenge.play_deadline > minDeadline
+        ? challenge.play_deadline
+        : minDeadline;
+
+    const claimed = await this.prisma.challenge.updateMany({
+      where: {
+        id: challengeId,
+        status: challenge.status,
+        winner_id: challenge.winner_id,
+      },
+      data: {
+        status: 'accepted',
+        winner_id: null,
+        final_score: null,
+        challenger_result: Prisma.DbNull,
+        challenged_result: Prisma.DbNull,
+        results_match: null,
+        first_result_at: null,
+        played_at: null,
+        resolved_at: null,
+        play_deadline: playDeadline,
+        accepted_at: challenge.accepted_at ?? now,
+      },
+    });
+    if (claimed.count === 0) {
+      throw new ConflictException(
+        'Este desafío acaba de cambiar. Recarga el panel y vuelve a intentarlo.',
+      );
+    }
+
+    if (wasCompleted) {
+      const winnerId = challenge.winner_id!;
+      const loserId =
+        winnerId === challenge.challenger_id
+          ? challenge.challenged_id
+          : challenge.challenger_id;
+      if (!keepPositions) {
+        await this.rules.revertWinMovement(
+          winnerId,
+          movement,
+          challenge.challenger_id,
+        );
+      }
+      await this.rules.revertStats(winnerId, loserId);
+    }
+
+    const pos = await this.positionsOf([
+      challenge.challenger_id,
+      challenge.challenged_id,
+    ]);
+    const a = pos.get(challenge.challenger_id)!;
+    const b = pos.get(challenge.challenged_id)!;
+    const positionsReverted =
+      wasCompleted && !keepPositions && movement.kind !== 'none';
+
+    this.notifyAsync(async () => {
+      if (wasCompleted) {
+        const groupId = process.env.WHATSAPP_GROUP_ID;
+        if (groupId) {
+          await whatsappService.sendGroupMessage(
+            groupId,
+            `🎾 *Escalerilla CTG — Resultado anulado*\n\n` +
+              `La comisión borró el resultado de ${a.name} vs ${b.name} porque se ingresó mal. ` +
+              `El partido queda pendiente de resultado.` +
+              (positionsReverted
+                ? `\n\n📈 Posiciones restauradas:\n  • ${a.name}: #${a.position}\n  • ${b.name}: #${b.position}`
+                : ''),
+          );
+        }
+      }
+      for (const p of [a, b]) {
+        await this.notificationsService.create(p.id, {
+          type: 'result_disputed',
+          title: 'Resultado borrado',
+          body:
+            `La comisión borró el resultado de tu desafío ${a.name} vs ${b.name}. ` +
+            `Vuelvan a ingresarlo en la app.`,
+          action_path: '/fixture',
+        });
+      }
+    });
+
+    return {
+      message: wasCompleted
+        ? positionsReverted
+          ? 'Resultado borrado. Posiciones y estadísticas restauradas; el desafío vuelve a estar por jugar.'
+          : 'Resultado borrado y estadísticas restauradas; el desafío vuelve a estar por jugar.' +
+            (keepPositions ? ' Las posiciones quedaron como estaban.' : '')
+        : 'Resultados ingresados borrados; los jugadores pueden volver a ingresarlo.',
+      positions_reverted: positionsReverted,
+      challenge: await this.loadWithPlayers(challengeId),
+    };
   }
 
   /**

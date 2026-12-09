@@ -1,4 +1,12 @@
-import { Controller, Get, Post, Delete, Body, Param } from '@nestjs/common';
+import {
+  Controller,
+  Get,
+  Post,
+  Delete,
+  Body,
+  Param,
+  Query,
+} from '@nestjs/common';
 import { AdminChallengesService } from './admin-challenges.service';
 import { ChallengeRulesService } from './challenge-rules.service';
 import { Admin } from '../auth/admin.decorator';
@@ -35,9 +43,25 @@ export class AdminChallengesController {
   @Post(':id/resolve')
   async resolveChallenge(
     @Param('id') id: string,
-    @Body() data: { winnerId: string; score: string },
+    @Body() data: { winnerId: string; score: string; keepPositions?: boolean },
   ) {
-    return this.adminService.resolveChallenge(id, data.winnerId, data.score);
+    return this.adminService.resolveChallenge(id, data.winnerId, data.score, {
+      keepPositions: data.keepPositions === true,
+    });
+  }
+
+  /**
+   * Borra el resultado ingresado (mal) de un desafío: vuelve a "por jugar" y
+   * se deshacen posiciones y estadísticas. Va antes de `DELETE :id`.
+   */
+  @Delete(':id/result')
+  async deleteResult(
+    @Param('id') id: string,
+    @Query('keepPositions') keepPositions?: string,
+  ) {
+    return this.adminService.deleteResult(id, {
+      keepPositions: keepPositions === 'true',
+    });
   }
 
   @Delete(':id')
