@@ -114,6 +114,29 @@ export class MasterController {
   }
 
   /**
+   * PATCH /master/matches/:id/result
+   * Corregir el resultado de un partido ya completado (admin)
+   */
+  @Admin()
+  @Patch('matches/:id/result')
+  editResult(
+    @Param('id') id: string,
+    @Body() body: { winner_id: string; score: string },
+  ) {
+    return this.masterService.editResult(id, body.winner_id, body.score);
+  }
+
+  /**
+   * DELETE /master/matches/:id/result
+   * Borrar el resultado de un partido: vuelve a pendiente (admin)
+   */
+  @Admin()
+  @Delete('matches/:id/result')
+  clearResult(@Param('id') id: string) {
+    return this.masterService.clearResult(id);
+  }
+
+  /**
    * PATCH /master/matches/:id/replace-player
    * Reemplazar a un jugador del playoff que no puede jugar (admin)
    */
