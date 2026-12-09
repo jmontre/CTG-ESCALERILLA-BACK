@@ -283,7 +283,10 @@ export class ChallengeRulesService {
 
     // Historial + corrimiento en UNA transacción (orden descendente: el
     // pivot 9999 libera la posición del ganador y cada update entra a un
-    // hueco recién liberado).
+    // hueco recién liberado). Las filas llevan la hora de la app, la misma
+    // que `resolved_at`: así `findWinMovement` las ubica sin depender del
+    // reloj de la base.
+    const at = new Date();
     await this.prisma.$transaction([
       ...affectedPlayers.map((player) =>
         this.prisma.rankingHistory.create({
@@ -292,6 +295,7 @@ export class ChallengeRulesService {
             old_position: player.position,
             position: player.position + 1,
             reason: 'challenge_lost',
+            created_at: at,
           },
         }),
       ),
@@ -301,6 +305,7 @@ export class ChallengeRulesService {
           old_position: oldWinnerPosition,
           position: targetPosition,
           reason: 'challenge_won',
+          created_at: at,
         },
       }),
       this.prisma.player.update({
@@ -391,21 +396,28 @@ export class ChallengeRulesService {
 
     const winnerId = challenge.winner_id;
     // La fila del corrimiento: el primer `challenge_won` del ganador desde
-    // que se resolvió el desafío (todos los flujos fijan `resolved_at` justo
-    // antes de `processWin`, también la corrección de ganador del admin). El
-    // tope de 10 minutos evita tomar la de un partido posterior cuando este
-    // no movió a nadie.
-    const won = await this.prisma.rankingHistory.findFirst({
-      where: {
-        player_id: winnerId,
-        reason: 'challenge_won',
-        created_at: {
-          gte: new Date(resolvedAt.getTime() - 60 * 1000),
-          lte: new Date(resolvedAt.getTime() + 10 * 60 * 1000),
+    // que se resolvió el desafío. Todos los flujos fijan `resolved_at` justo
+    // antes de `processWin`, también la corrección de ganador del admin, y
+    // `processWin` estampa sus filas con la hora de la app, así que la fila es
+    // siempre posterior a `resolved_at`. Sin margen hacia atrás a propósito:
+    // con margen se tomaba la fila de una aplicación anterior del mismo
+    // resultado (ya deshecha) cuando la nueva no movió a nadie. El tope de 10
+    // minutos evita tomar la de un partido posterior.
+    const findWon = (from: Date) =>
+      this.prisma.rankingHistory.findFirst({
+        where: {
+          player_id: winnerId,
+          reason: 'challenge_won',
+          created_at: {
+            gte: from,
+            lte: new Date(resolvedAt.getTime() + 10 * 60 * 1000),
+          },
         },
-      },
-      orderBy: { created_at: 'asc' },
-    });
+        orderBy: { created_at: 'asc' },
+      });
+    // (Prisma ya manda `created_at` desde la app aunque no se pase, así que
+    // las filas anteriores a este cambio cumplen lo mismo.)
+    const won = await findWon(resolvedAt);
     if (!won || won.old_position == null) return { kind: 'none' };
 
     const from = won.old_position;
@@ -431,7 +443,7 @@ export class ChallengeRulesService {
     }
 
     const moved = slice.slice(1);
-    const window = 60 * 1000;
+    const window = 2000; // mismas filas de la transacción de processWin
     const lostRows = await this.prisma.rankingHistory.findMany({
       where: {
         player_id: { in: moved.map((p) => p.id) },
@@ -518,6 +530,7 @@ export class ChallengeRulesService {
     }
 
     const { from, to, movedIds } = movement;
+    const at = new Date();
     // Los que bajaron están hoy en to+1..from (ese es el orden de movedIds) y
     // vuelven a to..from-1. Ascendente: cada uno entra al hueco que dejó el
     // anterior, después de sacar al ganador al pivot 9999.
@@ -528,6 +541,7 @@ export class ChallengeRulesService {
           old_position: to,
           position: from,
           reason: 'result_reverted',
+          created_at: at,
         },
       }),
       ...movedIds.map((id, i) =>
@@ -537,6 +551,7 @@ export class ChallengeRulesService {
             old_position: to + 1 + i,
             position: to + i,
             reason: 'result_reverted',
+            created_at: at,
           },
         }),
       ),

@@ -78,6 +78,13 @@ describe('Deshacer el resultado de un desafío', () => {
     });
   });
 
+  it('busca la fila desde resolved_at, sin tomar una aplicación anterior ya deshecha', async () => {
+    const { rules, prisma } = build();
+    await rules.findWinMovement(challenge);
+    const where = prisma.rankingHistory.findFirst.mock.calls[0][0].where;
+    expect(where.created_at.gte).toEqual(T);
+  });
+
   it('no lo da por deshacible si alguien del tramo se movió después', async () => {
     const { rules } = build({ laterMoves: 1 });
     const m = await rules.findWinMovement(challenge);
