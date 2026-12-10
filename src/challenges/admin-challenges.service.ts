@@ -330,10 +330,14 @@ export class AdminChallengesService {
    */
   async deleteResult(
     challengeId: string,
-    { keepPositions = false }: { keepPositions?: boolean } = {},
+    {
+      keepPositions = false,
+      playerId,
+    }: { keepPositions?: boolean; playerId?: string } = {},
   ) {
     const challenge = await this.loadWithPlayers(challengeId);
     if (!challenge) throw new NotFoundException('Desafío no encontrado');
+    if (playerId) return this.deletePlayerReport(challenge, playerId);
 
     const hasPartialResult =
       challenge.status === 'accepted' &&
@@ -451,6 +455,80 @@ export class AdminChallengesService {
         : 'Resultados ingresados borrados; los jugadores pueden volver a ingresarlo.',
       positions_reverted: positionsReverted,
       challenge: await this.loadWithPlayers(challengeId),
+    };
+  }
+
+  /**
+   * Borra solo lo que ingresó UN jugador (se equivocó al cargarlo), dejando
+   * el del otro. Solo mientras el desafío no está completado: si estaba en
+   * disputa vuelve a "por jugar" con el reporte que queda, y el que se borró
+   * puede volver a ingresarlo. Si queda un reporte, su plazo de 4 h para la
+   * auto-validación vuelve a contar desde ahora, para que el otro alcance a
+   * corregir el suyo.
+   */
+  private async deletePlayerReport(
+    challenge: NonNullable<Awaited<ReturnType<typeof this.loadWithPlayers>>>,
+    playerId: string,
+  ) {
+    const isChallenger = playerId === challenge.challenger_id;
+    if (!isChallenger && playerId !== challenge.challenged_id)
+      throw new BadRequestException('Ese jugador no es parte del desafío.');
+    if (challenge.status === 'completed')
+      throw new BadRequestException(
+        'Este desafío ya está completado: borra el resultado completo.',
+      );
+    if (challenge.status !== 'accepted' && challenge.status !== 'disputed')
+      throw new BadRequestException(
+        'Este desafío no tiene resultados ingresados que borrar.',
+      );
+    const own = isChallenger
+      ? challenge.challenger_result
+      : challenge.challenged_result;
+    const other = isChallenger
+      ? challenge.challenged_result
+      : challenge.challenger_result;
+    if (own == null)
+      throw new BadRequestException('Ese jugador no ha ingresado resultado.');
+
+    const claimed = await this.prisma.challenge.updateMany({
+      where: {
+        id: challenge.id,
+        status: challenge.status,
+        [isChallenger ? 'challenger_result' : 'challenged_result']: {
+          not: Prisma.DbNull,
+        },
+      },
+      data: {
+        status: 'accepted',
+        [isChallenger ? 'challenger_result' : 'challenged_result']:
+          Prisma.DbNull,
+        results_match: null,
+        first_result_at: other != null ? new Date() : null,
+      },
+    });
+    if (claimed.count === 0)
+      throw new ConflictException(
+        'Este desafío acaba de cambiar. Recarga el panel y vuelve a intentarlo.',
+      );
+
+    const name = isChallenger
+      ? challenge.challenger.name
+      : challenge.challenged.name;
+    this.notifyAsync(async () => {
+      await this.notificationsService.create(playerId, {
+        type: 'result_disputed',
+        title: 'Resultado borrado',
+        body:
+          `La comisión borró el resultado que ingresaste en el desafío ` +
+          `${challenge.challenger.name} vs ${challenge.challenged.name}. Vuelve a ingresarlo en la app.`,
+        action_path: '/fixture',
+      });
+    });
+
+    return {
+      message: `Se borró el resultado que ingresó ${name}. Puede volver a ingresarlo.`,
+      positions_reverted: false,
+      challenge: await this.loadWithPlayers(challenge.id),
     };
   }
 

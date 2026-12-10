@@ -213,5 +213,36 @@ describe('Deshacer el resultado de un desafío', () => {
       expect(rules.revertStats).toHaveBeenCalled();
       expect(res.positions_reverted).toBe(false);
     });
+
+    it('con playerId borra solo lo que ingresó ese jugador y deja el del otro', async () => {
+      const { service, prisma, rules } = admin({ kind: 'none' });
+      prisma.challenge.findUnique.mockResolvedValue({
+        ...challenge,
+        status: 'disputed',
+        winner_id: null,
+        challenger_result: { winnerId: 'pineda', score: '6-3, 6-4' },
+        challenged_result: { winnerId: 'pinilla', score: '6-3, 6-4' },
+        challenger: { id: 'pineda', name: 'Pineda' },
+        challenged: { id: 'pinilla', name: 'Pinilla' },
+      });
+
+      const res = await service.deleteResult('c1', { playerId: 'pinilla' });
+
+      const claim = prisma.challenge.updateMany.mock.calls[0][0];
+      expect(claim.data.status).toBe('accepted');
+      expect(claim.data).toHaveProperty('challenged_result');
+      expect(claim.data).not.toHaveProperty('challenger_result');
+      expect(claim.data.first_result_at).toBeInstanceOf(Date);
+      expect(rules.revertStats).not.toHaveBeenCalled();
+      expect(res.message).toMatch(/Pinilla/);
+    });
+
+    it('con playerId no toca un desafío ya completado', async () => {
+      const { service, prisma } = admin({ kind: 'none' });
+      await expect(
+        service.deleteResult('c1', { playerId: 'pinilla' }),
+      ).rejects.toThrow(/completado/);
+      expect(prisma.challenge.updateMany).not.toHaveBeenCalled();
+    });
   });
 });

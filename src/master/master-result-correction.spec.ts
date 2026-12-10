@@ -186,4 +186,24 @@ describe('MasterService — corrección de resultados', () => {
       /cerrada/,
     );
   });
+
+  it('borrar el reporte de un solo jugador deja el del otro y saca la disputa', async () => {
+    const target = m('p1', 'playoff', 'E', 'F', {
+      status: 'disputed',
+      player1_result: { winnerId: 'E', score: '6-3, 6-4' },
+      player2_result: { winnerId: 'F', score: '6-3, 6-4' },
+    });
+    const { service, prisma } = build(target, [target]);
+    prisma.player.findUnique = jest
+      .fn()
+      .mockResolvedValue({ name: 'Efe', phone: null });
+
+    const res = await service.clearResult('p1', 'F');
+
+    const claim = prisma.masterMatch.updateMany.mock.calls[0][0];
+    expect(claim.data.status).toBe('pending');
+    expect(claim.data).toHaveProperty('player2_result');
+    expect(claim.data).not.toHaveProperty('player1_result');
+    expect(res.message).toMatch(/Efe/);
+  });
 });

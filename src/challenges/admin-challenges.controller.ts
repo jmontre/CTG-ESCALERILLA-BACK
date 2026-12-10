@@ -58,9 +58,12 @@ export class AdminChallengesController {
   async deleteResult(
     @Param('id') id: string,
     @Query('keepPositions') keepPositions?: string,
+    @Query('player') player?: string,
   ) {
+    // Con ?player=<id> borra solo lo que ingresó ese jugador.
     return this.adminService.deleteResult(id, {
       keepPositions: keepPositions === 'true',
+      playerId: player || undefined,
     });
   }
 

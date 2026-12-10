@@ -1160,6 +1160,61 @@ export class MasterService {
     return nothing;
   }
 
+  /**
+   * Borra solo lo que ingresó UN jugador (se equivocó), dejando el del otro.
+   * Solo antes de que el partido esté completado; una disputa vuelve a
+   * pendiente para que el que se equivocó lo ingrese de nuevo.
+   */
+  private async clearPlayerReport(
+    match: {
+      id: string;
+      status: string;
+      player1_id: string;
+      player2_id: string;
+      player1_result: Prisma.JsonValue | null;
+      player2_result: Prisma.JsonValue | null;
+    },
+    playerId: string,
+  ) {
+    const isP1 = playerId === match.player1_id;
+    if (!isP1 && playerId !== match.player2_id)
+      throw new BadRequestException('Ese jugador no es parte del partido.');
+    if (match.status === 'completed')
+      throw new BadRequestException(
+        'Este partido ya está completado: borra el resultado completo.',
+      );
+    if ((isP1 ? match.player1_result : match.player2_result) == null)
+      throw new BadRequestException('Ese jugador no ha ingresado resultado.');
+
+    const field = isP1 ? 'player1_result' : 'player2_result';
+    const claimed = await this.prisma.masterMatch.updateMany({
+      where: {
+        id: match.id,
+        status: match.status,
+        [field]: { not: Prisma.DbNull },
+      },
+      data: { status: 'pending', [field]: Prisma.DbNull },
+    });
+    if (claimed.count === 0)
+      throw new BadRequestException(
+        'Este resultado acaba de cambiar. Recarga y vuelve a intentarlo.',
+      );
+
+    const player = await this.prisma.player.findUnique({
+      where: { id: playerId },
+      select: { name: true, phone: true },
+    });
+    this.notifyAsync(async () => {
+      await this.sendWsp(
+        player?.phone,
+        `🏆 *Master CTG*\n\nLa comisión borró el resultado que ingresaste porque estaba mal. Vuelve a ingresarlo en la app.`,
+      );
+    });
+    return {
+      message: `Se borró el resultado que ingresó ${player?.name ?? 'el jugador'}. Puede volver a ingresarlo.`,
+    };
+  }
+
   /** El cuadro de una temporada ya cerrada no se corrige: el reordenamiento ya se aplicó. */
   private async assertSeasonOpen(seasonId: string) {
     const season = await this.prisma.masterSeason.findUnique({
@@ -1256,11 +1311,12 @@ export class MasterService {
    * descuenta de la tabla del grupo y la fase siguiente se deshace si ya se
    * había armado (solo si nadie la jugó todavía).
    */
-  async clearResult(matchId: string) {
+  async clearResult(matchId: string, playerId?: string) {
     const match = await this.prisma.masterMatch.findUnique({
       where: { id: matchId },
     });
     if (!match) throw new NotFoundException('Partido no encontrado');
+    if (playerId) return this.clearPlayerReport(match, playerId);
     if (!this.isPlayed(match))
       throw new BadRequestException(
         'Este partido no tiene un resultado ingresado que borrar.',
