@@ -62,12 +62,13 @@ async function bootstrap() {
     credentials: true,
   });
 
-  console.log('🔄 Inicializando WhatsApp Bot...');
-  await whatsappService.initialize();
-
   await app.listen(port);
   console.log(`🚀 Backend corriendo en puerto ${port}`);
-  console.log('📱 Test WhatsApp: POST /test/whatsapp');
+  console.log('📱 Estado WhatsApp: GET /test/whatsapp/estado');
+
+  // En segundo plano: si WhatsApp Web no carga (la librería espera sin tope a
+  // que abra la página), no puede dejar la API entera sin levantar.
+  void whatsappService.initialize();
 }
 
 bootstrap();
