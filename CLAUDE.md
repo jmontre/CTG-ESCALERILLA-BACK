@@ -92,7 +92,7 @@ export const whatsappService = new WhatsAppService();
 export const emailService = new EmailService();
 ```
 
-Se importan directamente. Es intencional: WhatsApp mantiene una sesión Puppeteer/Chromium persistente durante toda la vida del proceso (se inicializa en `main.ts` antes de `app.listen`).
+Se importan directamente. Es intencional: WhatsApp mantiene una sesión Puppeteer/Chromium persistente durante toda la vida del proceso (se inicializa en `main.ts` **después** de `app.listen`, en segundo plano, para que un WhatsApp Web que no carga no deje la API abajo).
 
 ### Autenticación: guards globales
 
@@ -388,6 +388,9 @@ Trigger manual: `POST /cron/run` (ejecuta los dos primeros).
 - Pasó en sep-2026: la 1.34.6 dejó de funcionar con WhatsApp Web `2.3000.1047523314` (no existe `window.Store`); la 1.34.7 lo arregló (usa `window.require`). Reescanear el QR **no** lo arregla.
 - Pasó de nuevo el 9-nov-2026 con la 1.34.7 (autentica, nunca `ready`). Sin versión nueva en npm, se fijó la librería al commit `064a3d5` de `main` de wwebjs (incluye el ajuste a `id._serialized` → `id.$1`), instalada por `git+https` — por eso el Dockerfile instala `git`. Volver a una versión de npm en cuanto salga una que funcione.
 - Si WhatsApp pide vincular de nuevo, el log imprime el texto del QR para pegarlo en https://qr.io y escanearlo con el teléfono del club.
+- **Estado y QR sin leer logs**: `GET /test/whatsapp/estado` (admin) devuelve `status` (`starting|qr|authenticated|ready|error|...`), `last_error`, si hay sesión guardada y, si está esperando vincular, el texto del QR. `POST /test/whatsapp/reiniciar` con `{ "borrar_sesion": true }` borra la sesión y fuerza un QR nuevo.
+- Si `initialize()` falla (típico: `auth timeout`), cierra Chromium y reintenta a los 30 s, 2 min y 5 min. El tope de carga de WhatsApp Web es `WHATSAPP_AUTH_TIMEOUT_MS` (default 120 s; el de la librería, 30 s, se quedaba corto en Railway).
+- Para que la sesión sobreviva a los deploys, `WHATSAPP_SESSION_PATH` tiene que apuntar a un **Volume** de Railway; sin volume cada deploy pide QR de nuevo.
 - Para diagnosticar, el servicio registra los errores de la página (`🧩`) y, si no llega a `ready` en 90 s (`WHATSAPP_READY_WATCHDOG_MS`), vuelca versión de WhatsApp Web, de Chromium y qué piezas internas existen (`🩺`). Al conectar deja la versión que funciona (`📦`).
 - Antes de desplegar otra versión de la librería: `npx ts-node scripts/probar-whatsapp.ts`, escaneando con un WhatsApp **personal** (no el del club). Dice si llega a `ready` sin tocar producción.
 

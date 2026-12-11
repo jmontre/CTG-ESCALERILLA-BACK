@@ -6,22 +6,139 @@ import * as path from 'path';
  * Espera tras `initialize()` antes de volcar un diagnóstico si el cliente no
  * llegó a `ready`. Configurable para poder probarlo en local sin esperar.
  */
-const READY_WATCHDOG_MS = Number(process.env.WHATSAPP_READY_WATCHDOG_MS) || 90_000;
+const READY_WATCHDOG_MS =
+  Number(process.env.WHATSAPP_READY_WATCHDOG_MS) || 90_000;
+
+/**
+ * Cuánto espera la librería a que WhatsApp Web cargue (y a que diga si hace
+ * falta QR) antes de rendirse con `auth timeout`. Su default es 30 s, y en
+ * Railway, con una sesión guardada grande y `--single-process`, la página puede
+ * tardar más: el arranque fallaba sin QR y sin conectar.
+ */
+const AUTH_TIMEOUT_MS = Number(process.env.WHATSAPP_AUTH_TIMEOUT_MS) || 120_000;
+
+/** Reintentos de arranque si `initialize()` falla (espera antes de cada uno). */
+const RETRY_DELAYS_MS = [30_000, 120_000, 300_000];
+
+export type WhatsAppStatus =
+  | 'disabled'
+  | 'starting'
+  | 'qr'
+  | 'authenticated'
+  | 'ready'
+  | 'auth_failure'
+  | 'disconnected'
+  | 'error';
 
 export class WhatsAppService {
   private client: Client;
   private ready = false;
   private pageDiagnosticsAttached = false;
 
+  // Estado visible desde GET /test/whatsapp/estado: sin esto la única forma de
+  // saber qué pasó (o de recuperar el QR) era buscar en los logs de Railway.
+  private status: WhatsAppStatus = 'disabled';
+  private statusAt = new Date();
+  private lastQr: string | null = null;
+  private lastQrAt: Date | null = null;
+  private lastError: string | null = null;
+  private attempt = 0;
+  private retryTimer: NodeJS.Timeout | null = null;
+  private starting = false;
+
+  private get dataPath() {
+    return process.env.WHATSAPP_SESSION_PATH || '.wwebjs_auth';
+  }
+
+  private setStatus(status: WhatsAppStatus) {
+    this.status = status;
+    this.statusAt = new Date();
+  }
+
+  getStatus() {
+    return {
+      enabled: process.env.WHATSAPP_ENABLED === 'true',
+      status: this.status,
+      since: this.statusAt,
+      ready: this.ready,
+      attempt: this.attempt,
+      last_error: this.lastError,
+      // El QR caduca a los ~20 s y WhatsApp manda uno nuevo: solo vale el último.
+      qr: this.status === 'qr' ? this.lastQr : null,
+      qr_at: this.status === 'qr' ? this.lastQrAt : null,
+      session_path: this.dataPath,
+      session_saved: fs.existsSync(path.join(this.dataPath, 'session')),
+    };
+  }
+
+  /**
+   * Cierra el navegador y vuelve a arrancar. Con `clearSession` borra la sesión
+   * guardada, así que WhatsApp pide vincular de nuevo y aparece un QR nuevo.
+   */
+  async restart(clearSession = false) {
+    if (process.env.WHATSAPP_ENABLED !== 'true') return this.getStatus();
+    if (this.retryTimer) clearTimeout(this.retryTimer);
+    this.retryTimer = null;
+    await this.destroyClient();
+    if (clearSession) {
+      const dir = path.join(this.dataPath, 'session');
+      fs.rmSync(dir, { recursive: true, force: true });
+      console.log(`🗑️ Sesión de WhatsApp borrada (${dir}): se pedirá QR nuevo`);
+    }
+    this.attempt = 0;
+    void this.initialize();
+    return this.getStatus();
+  }
+
+  private async destroyClient() {
+    const client = this.client;
+    this.client = undefined as unknown as Client;
+    this.ready = false;
+    this.pageDiagnosticsAttached = false;
+    if (!client) return;
+    try {
+      await client.destroy();
+    } catch (error) {
+      console.error(
+        '⚠️ Error cerrando el cliente de WhatsApp:',
+        (error as Error)?.message ?? error,
+      );
+    }
+  }
+
+  private scheduleRetry() {
+    const delay = RETRY_DELAYS_MS[this.attempt - 1];
+    if (delay === undefined) {
+      console.error(
+        `❌ WhatsApp no arrancó tras ${this.attempt} intentos. Reintentar con POST /test/whatsapp/reiniciar`,
+      );
+      return;
+    }
+    console.log(
+      `🔁 Reintentando WhatsApp en ${Math.round(delay / 1000)}s (intento ${this.attempt + 1})`,
+    );
+    this.retryTimer = setTimeout(() => {
+      this.retryTimer = null;
+      void this.initialize();
+    }, delay);
+    this.retryTimer.unref?.();
+  }
+
   async initialize() {
     if (process.env.WHATSAPP_ENABLED !== 'true') {
       console.log('⚠️ WhatsApp desactivado (WHATSAPP_ENABLED != true)');
+      this.setStatus('disabled');
       return;
     }
+    if (this.starting) return;
+    this.starting = true;
+    this.attempt += 1;
+    this.lastError = null;
+    this.setStatus('starting');
 
-    console.log('🔄 Inicializando WhatsApp Bot...');
+    console.log(`🔄 Inicializando WhatsApp Bot... (intento ${this.attempt})`);
 
-    const dataPath = process.env.WHATSAPP_SESSION_PATH || '.wwebjs_auth';
+    const dataPath = this.dataPath;
 
     const lockFiles = [
       path.join(dataPath, 'SingletonLock'),
@@ -60,6 +177,7 @@ export class WhatsAppService {
       authStrategy: new LocalAuth({
         dataPath,
       }),
+      authTimeoutMs: AUTH_TIMEOUT_MS,
       puppeteer: {
         headless: true,
         executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || undefined,
@@ -73,6 +191,9 @@ export class WhatsAppService {
     });
 
     this.client.on('qr', (qr) => {
+      this.lastQr = qr;
+      this.lastQrAt = new Date();
+      this.setStatus('qr');
       console.log(
         '\n╔════════════════════════════════════════════════════════════╗',
       );
@@ -100,6 +221,9 @@ export class WhatsAppService {
     this.client.on('ready', () => {
       console.log('✅ WhatsApp conectado! 🎉');
       this.ready = true;
+      this.attempt = 0;
+      this.lastQr = null;
+      this.setStatus('ready');
       // La versión de WhatsApp Web con la que SÍ funcionó: la referencia para
       // comparar la próxima vez que deje de llegar a `ready`.
       void this.client
@@ -110,6 +234,7 @@ export class WhatsAppService {
 
     this.client.on('authenticated', () => {
       console.log('✅ Autenticado correctamente');
+      if (!this.ready) this.setStatus('authenticated');
       // El paso que sigue (inyectar los módulos de WhatsApp Web y emitir
       // `ready`) corre DENTRO de la página de Chromium: la librería lo registra
       // con `exposeFunction`, así que si falla, el error vuelve a la página y
@@ -127,14 +252,18 @@ export class WhatsAppService {
       console.log(`🔁 WhatsApp cambió de estado: ${state}`);
     });
 
-    this.client.on('auth_failure', () => {
-      console.log('❌ Error de autenticación');
+    this.client.on('auth_failure', (message) => {
+      console.log('❌ Error de autenticación', message ?? '');
       this.ready = false;
+      this.lastError = `auth_failure: ${message ?? ''}`;
+      this.setStatus('auth_failure');
     });
 
     this.client.on('disconnected', (reason) => {
       console.log('❌ Desconectado:', reason);
       this.ready = false;
+      this.lastError = `disconnected: ${reason}`;
+      this.setStatus('disconnected');
     });
 
     try {
@@ -142,7 +271,18 @@ export class WhatsAppService {
       this.attachPageDiagnostics();
       this.scheduleReadyWatchdog();
     } catch (error) {
-      console.error('❌ Error inicializando WhatsApp:', error);
+      // Típico: 'auth timeout' — WhatsApp Web no terminó de cargar a tiempo, o
+      // cambió por dentro y la librería ya no lo reconoce. Antes quedaba así
+      // hasta el próximo deploy: sin QR, sin conexión y con Chromium abierto.
+      const detalle = error instanceof Error ? error.message : String(error);
+      console.error('❌ Error inicializando WhatsApp:', detalle);
+      this.lastError = detalle;
+      this.setStatus('error');
+      await this.logReadinessDiagnostics();
+      await this.destroyClient();
+      this.scheduleRetry();
+    } finally {
+      this.starting = false;
     }
   }
 
@@ -180,10 +320,13 @@ export class WhatsAppService {
   }
 
   private async logReadinessDiagnostics() {
-    const segundos = Math.round(READY_WATCHDOG_MS / 1000);
-    console.error(`🩺 WhatsApp sigue sin 'ready' ${segundos}s después de inicializar. Diagnóstico:`);
+    if (!this.client) return;
+    console.error(
+      `🩺 WhatsApp sin 'ready' (estado: ${this.status}). Diagnóstico:`,
+    );
     try {
-      const libVersion: string = require('whatsapp-web.js/package.json').version;
+      const libVersion: string =
+        require('whatsapp-web.js/package.json').version;
       const browserVersion = await this.client.pupBrowser?.version();
       const page = await this.client.pupPage?.evaluate(() => {
         const w = window as any;
@@ -196,11 +339,26 @@ export class WhatsAppService {
           store: typeof w.Store,
           wwebjs: typeof w.WWebJS,
           requireFn: typeof w.require,
+          // Lo que la librería espera para decidir si pedir QR: si queda en
+          // null, WhatsApp Web cambió por dentro (hay que actualizar la librería).
+          socketState: (() => {
+            try {
+              return w.require?.('WAWebSocketModel')?.Socket?.state ?? null;
+            } catch {
+              return 'require-error';
+            }
+          })(),
         };
       });
-      console.error('🩺', JSON.stringify({ libVersion, browserVersion, ...page }));
+      console.error(
+        '🩺',
+        JSON.stringify({ libVersion, browserVersion, ...page }),
+      );
     } catch (error) {
-      console.error('🩺 No se pudo leer el estado de la página:', (error as Error)?.message ?? error);
+      console.error(
+        '🩺 No se pudo leer el estado de la página:',
+        (error as Error)?.message ?? error,
+      );
     }
   }
 
