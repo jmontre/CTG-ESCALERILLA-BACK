@@ -343,7 +343,12 @@ export class WhatsAppService {
           // null, WhatsApp Web cambió por dentro (hay que actualizar la librería).
           socketState: (() => {
             try {
-              return w.require?.('WAWebSocketModel')?.Socket?.state ?? null;
+              return (
+                w.require?.('WAWebBackendEventBus')?.BackendEventBus
+                  ?.socketState ??
+                w.require?.('WAWebSocketModel')?.Socket?.state ??
+                null
+              );
             } catch {
               return 'require-error';
             }
