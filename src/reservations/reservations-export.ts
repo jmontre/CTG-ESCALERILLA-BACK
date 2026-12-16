@@ -109,6 +109,14 @@ export interface ReservationExportRow {
   cancelled_at: string;
   cancel_reason: string;
   late_cancellation: boolean;
+  /** Quién canceló: el socio (con nombre), Administrador o Sistema. */
+  cancelled_by: string;
+  /** Con cuántas horas de anticipación al turno se canceló. */
+  cancel_hours_before: number | null;
+  /** Reserva nueva que vino de modificar otra: fecha, hora y cancha que tenía antes. */
+  modified_from: string;
+  /** Reserva original que se modificó: fecha, hora y cancha a la que se cambió. */
+  modified_to: string;
   challenge_status: string;
   challenger_name: string;
   challenged_name: string;
@@ -149,6 +157,72 @@ const MASTER_ROUND_LABEL: Record<string, string> = {
 };
 
 export const LATE_CANCEL_REASON = 'Cancelación tardía - turno descontado';
+export const MODIFIED_REASON = 'Modificada por jugador';
+
+/**
+ * Margen para unir una reserva modificada con la que la reemplazó. `modify`
+ * cancela la original y crea la nueva en la misma transacción, así que el
+ * `cancelled_at` de una y el `created_at` de la otra difieren en milisegundos;
+ * el minuto cubre el desfase entre el reloj de la app y el de la base.
+ */
+export const MODIFY_PAIR_WINDOW_MS = 60_000;
+
+export interface PairSlot {
+  id: string;
+  player_id: string;
+  date: Date;
+  time_slot: string;
+  court: { name: string } | null;
+}
+
+export interface ModificationLinks {
+  /** id de la reserva nueva → la original que reemplazó */
+  from: Map<string, PairSlot>;
+  /** id de la reserva original → la nueva que la reemplazó */
+  to: Map<string, PairSlot>;
+}
+
+/**
+ * Une cada reserva cancelada por modificación con la nueva del mismo jugador
+ * creada en el mismo instante (la más cercana dentro del margen).
+ */
+export function pairModifications(
+  modified: (PairSlot & { cancelled_at: Date | null })[],
+  candidates: (PairSlot & { created_at: Date })[],
+): ModificationLinks {
+  const from = new Map<string, PairSlot>();
+  const to = new Map<string, PairSlot>();
+  const used = new Set<string>();
+  // De la más antigua a la más nueva, para que una cadena (modificada dos
+  // veces) se una eslabón por eslabón.
+  const olds = [...modified]
+    .filter((m) => m.cancelled_at)
+    .sort((a, b) => a.cancelled_at.getTime() - b.cancelled_at.getTime());
+  for (const old of olds) {
+    const t = old.cancelled_at.getTime();
+    let best: (PairSlot & { created_at: Date }) | undefined;
+    for (const c of candidates) {
+      if (c.id === old.id || c.player_id !== old.player_id || used.has(c.id))
+        continue;
+      const d = Math.abs(c.created_at.getTime() - t);
+      if (d > MODIFY_PAIR_WINDOW_MS) continue;
+      if (!best || d < Math.abs(best.created_at.getTime() - t)) best = c;
+    }
+    if (best) {
+      used.add(best.id);
+      from.set(best.id, old);
+      to.set(old.id, best);
+    }
+  }
+  return { from, to };
+}
+
+/** "YYYY-MM-DD HH:mm · Cancha" para mostrar el otro lado de una modificación. */
+export function describeSlot(s: PairSlot): string {
+  return [`${dbDateStr(s.date)} ${s.time_slot}`, s.court?.name]
+    .filter(Boolean)
+    .join(' · ');
+}
 
 /** Fecha @db.Date (medianoche UTC) → YYYY-MM-DD, sin correrse de día. */
 function dbDateStr(date: Date): string {
@@ -171,6 +245,39 @@ function addMinutes(slot: string, minutes: number): string {
   const [h, m] = slot.split(':').map(Number);
   const total = h * 60 + m + minutes;
   return `${String(Math.floor(total / 60) % 24).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+}
+
+/**
+ * Quién canceló. No se guarda en la base: se deduce del motivo, que cada
+ * camino del código escribe fijo. El socio solo puede cancelar sus propias
+ * reservas (`cancel` exige ser el dueño), así que sin motivo, tardía o
+ * modificada es el mismo que reservó.
+ */
+const SYSTEM_REASONS: Record<string, string> = {
+  'Partido completado': 'Sistema (partido terminado)',
+  'Fecha reprogramada': 'Jugador del partido (reprogramó la fecha)',
+};
+
+export function cancelledBy(r: ExportReservation): string {
+  if (r.status !== 'cancelled') return '';
+  const reason = r.cancel_reason;
+  if (!reason || reason === LATE_CANCEL_REASON || reason === MODIFIED_REASON) {
+    return r.player?.name ? `${r.player.name} (socio)` : 'Socio';
+  }
+  if (SYSTEM_REASONS[reason]) return SYSTEM_REASONS[reason];
+  // El resto viene de acciones de admin: 'Cancelada por administrador' o el
+  // motivo que escribió al anularla, 'Torneo eliminado', 'Cambio de jugador
+  // en el playoff' y las bajas de socio.
+  return 'Administrador';
+}
+
+/** Horas entre la cancelación y el inicio del turno (1 decimal; negativo = ya había empezado). */
+function hoursBeforeCancel(r: ExportReservation): number | null {
+  const cancelled = chileDateTime(r.cancelled_at);
+  if (!cancelled) return null;
+  const start = new Date(`${dbDateStr(r.date)}T${r.time_slot}:00Z`).getTime();
+  const at = new Date(cancelled.replace(' ', 'T') + ':00Z').getTime();
+  return Math.round(((start - at) / 36e5) * 10) / 10;
 }
 
 /** Horas entre que se hizo la reserva y el inicio del turno (1 decimal). */
@@ -196,6 +303,7 @@ export function buildExportRows(
   challenges: ExportChallenge[],
   lightConfigs: ExportLightConfig[],
   parents: { id: string; name: string }[],
+  links: ModificationLinks = { from: new Map(), to: new Map() },
 ): ReservationExportRow[] {
   const challengeById = new Map(challenges.map((c) => [c.id, c]));
   const lightByDate = new Map(lightConfigs.map((c) => [dbDateStr(c.date), c]));
@@ -276,6 +384,13 @@ export function buildExportRows(
         r.cancel_reason ??
         (r.status === 'cancelled' ? 'Cancelada por el socio' : ''),
       late_cancellation: r.cancel_reason === LATE_CANCEL_REASON,
+      cancelled_by: cancelledBy(r),
+      cancel_hours_before:
+        r.status === 'cancelled' ? hoursBeforeCancel(r) : null,
+      modified_from: links.from.has(r.id)
+        ? describeSlot(links.from.get(r.id))
+        : '',
+      modified_to: links.to.has(r.id) ? describeSlot(links.to.get(r.id)) : '',
       challenge_status: ch
         ? (CHALLENGE_STATUS_LABEL[ch.status] ?? ch.status)
         : mm
