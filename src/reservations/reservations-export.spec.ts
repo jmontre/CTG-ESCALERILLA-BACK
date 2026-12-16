@@ -1,3 +1,9 @@
+import { Test } from '@nestjs/testing';
+import { ReservationsService } from './reservations.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { AppLogger } from '../common/app.logger';
+import { NotificationsService } from '../notifications/notifications.service';
+import { AchievementsService } from '../achievements/achievements.service';
 import { buildExportRows, chileDateTime } from './reservations-export';
 
 const base = {
@@ -110,5 +116,59 @@ describe('buildExportRows', () => {
 
   it('chileDateTime vacío si no hay fecha', () => {
     expect(chileDateTime(null)).toBe('');
+  });
+});
+
+describe('ReservationsService.getExport — rango', () => {
+  const prismaMock = {
+    reservation: { findMany: jest.fn().mockResolvedValue([]) },
+    lightChargeConfig: { findMany: jest.fn().mockResolvedValue([]) },
+    challenge: { findMany: jest.fn().mockResolvedValue([]) },
+    player: { findMany: jest.fn().mockResolvedValue([]) },
+  };
+  let service: ReservationsService;
+
+  beforeEach(async () => {
+    jest.clearAllMocks();
+    const module = await Test.createTestingModule({
+      providers: [
+        ReservationsService,
+        { provide: PrismaService, useValue: prismaMock },
+        { provide: AppLogger, useValue: {} },
+        { provide: NotificationsService, useValue: {} },
+        { provide: AchievementsService, useValue: {} },
+      ],
+    }).compile();
+    service = module.get(ReservationsService);
+  });
+
+  const whereOf = () => {
+    const calls = prismaMock.reservation.findMany.mock.calls as [
+      { where: unknown },
+    ][];
+    return calls[0][0].where;
+  };
+
+  it('sin fechas trae todo el historial', async () => {
+    const res = await service.getExport();
+    expect(whereOf()).toEqual({});
+    expect(res).toEqual({ from: null, to: null, rows: [] });
+  });
+
+  it('con rango filtra por fecha, ambos inclusive', async () => {
+    await service.getExport('2026-12-01', '2026-12-15');
+    expect(whereOf()).toEqual({
+      date: {
+        gte: new Date('2026-12-01T00:00:00Z'),
+        lte: new Date('2026-12-15T00:00:00Z'),
+      },
+    });
+  });
+
+  it('rechaza fechas mal formadas o al revés', async () => {
+    await expect(service.getExport('2026-13', undefined)).rejects.toThrow();
+    await expect(
+      service.getExport('2026-12-15', '2026-12-01'),
+    ).rejects.toThrow();
   });
 });

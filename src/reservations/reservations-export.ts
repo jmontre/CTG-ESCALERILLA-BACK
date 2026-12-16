@@ -11,9 +11,6 @@
 /** Estados que cuentan como turno jugado (los que se cobran). */
 const PLAYED = ['active', 'completed'];
 
-/** Rango máximo del export, para no traerse años de reservas de un golpe. */
-export const EXPORT_MAX_DAYS = 400;
-
 const SLOT_DURATION_MIN = 90;
 
 const WEEKDAYS = [

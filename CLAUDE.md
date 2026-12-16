@@ -77,7 +77,7 @@ AppModule
 | `/admin/challenges` | resolve, cancel, force delete, extend deadline, **entry-limit** (GET/POST) | |
 | `/master` | `GET /?season=`, `GET /seasons`, `GET /:cat?season=`, generate, schedule, player-result, result (admin), replace-player (admin), check-final | todo lo público va por temporada |
 | `/seasons` | periods, me/summary, `:slug`/standings, **next**, open, `:slug`/close, **rollover** (admin) | |
-| `/reservations` | availability, courts, season, blocks, stats, light-config/summary, **export** (admin, `?from=&to=`), my, CRUD | `export` arma una fila por reserva con todo (ver `reservations-export.ts`) |
+| `/reservations` | availability, courts, season, blocks, stats, light-config/summary, **export** (admin, `?from=&to=`, ambos opcionales: sin ninguno = todo el historial), my, CRUD | `export` arma una fila por reserva con todo (ver `reservations-export.ts`) |
 | `/cron` | `POST /cron/run` (trigger manual) | |
 | `/test` | pruebas WhatsApp | sin auth |
 

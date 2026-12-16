@@ -16,7 +16,7 @@ import {
   chileWeekBoundsFromStr,
   monthBoundsUTC,
 } from '../common/dates';
-import { buildExportRows, EXPORT_MAX_DAYS } from './reservations-export';
+import { buildExportRows } from './reservations-export';
 
 const HIGH_DEMAND_SLOTS: Record<string, string[]> = {
   verano: ['07:45', '09:30', '18:15', '20:00'],
@@ -283,25 +283,34 @@ export class ReservationsService {
    * del panel de admin. Incluye todas: normales, escuelas, desafíos, Master y
    * canceladas. Ver `reservations-export.ts`.
    */
-  async getExport(from: string, to: string) {
+  async getExport(from?: string, to?: string) {
+    // Ambos opcionales: sin `from` es desde la primera reserva, sin `to` hasta
+    // la última (incluidas las futuras). Sin ninguno, todo el historial.
     const re = /^\d{4}-\d{2}-\d{2}$/;
-    if (!re.test(from ?? '') || !re.test(to ?? '')) {
+    if ((from && !re.test(from)) || (to && !re.test(to))) {
       throw new BadRequestException(
-        'Indica el rango de fechas como from=YYYY-MM-DD y to=YYYY-MM-DD.',
+        'Indica las fechas como from=YYYY-MM-DD y to=YYYY-MM-DD.',
       );
     }
-    const start = new Date(`${from}T00:00:00Z`);
-    const end = new Date(`${to}T00:00:00Z`);
-    if (isNaN(start.getTime()) || isNaN(end.getTime()) || end < start) {
+    const start = from ? new Date(`${from}T00:00:00Z`) : undefined;
+    const end = to ? new Date(`${to}T00:00:00Z`) : undefined;
+    if (
+      (start && isNaN(start.getTime())) ||
+      (end && isNaN(end.getTime())) ||
+      (start && end && end < start)
+    ) {
       throw new BadRequestException('El rango de fechas no es válido.');
     }
-    if ((end.getTime() - start.getTime()) / 864e5 > EXPORT_MAX_DAYS) {
-      throw new BadRequestException(
-        `El rango máximo es de ${EXPORT_MAX_DAYS} días.`,
-      );
-    }
 
-    const where = { date: { gte: start, lte: end } };
+    const where =
+      start || end
+        ? {
+            date: {
+              ...(start ? { gte: start } : {}),
+              ...(end ? { lte: end } : {}),
+            },
+          }
+        : {};
     const [reservations, lightConfigs] = await Promise.all([
       this.prisma.reservation.findMany({
         where,
@@ -373,8 +382,8 @@ export class ReservationsService {
     ]);
 
     return {
-      from,
-      to,
+      from: from ?? null,
+      to: to ?? null,
       rows: buildExportRows(reservations, challenges, lightConfigs, parents),
     };
   }
