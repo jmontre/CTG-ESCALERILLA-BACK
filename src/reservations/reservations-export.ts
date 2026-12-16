@@ -106,7 +106,6 @@ export interface ReservationExportRow {
   has_guest: boolean;
   guest_name: string;
   guest_fee: number; // valor de la visita (0 si no trae)
-  guest_paid: boolean;
   light_charge: boolean; // el turno tiene cobro de luz
   light_amount: number; // monto de luz cobrable (0 si no aplica)
   total_charge: number; // visita + luz, solo si el turno se jugó
@@ -272,7 +271,6 @@ export function buildExportRows(
       has_guest: r.has_guest,
       guest_name: r.guest_name ?? '',
       guest_fee: guestFee,
-      guest_paid: r.guest_paid,
       light_charge: lightCharged,
       light_amount: lightAmount,
       total_charge: played ? guestFee + lightAmount : 0,
