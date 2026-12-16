@@ -88,6 +88,13 @@ export class ReservationsController {
     return this.reservationsService.getStats(month);
   }
 
+  /** Export completo para el Excel del panel: ?from=YYYY-MM-DD&to=YYYY-MM-DD */
+  @Admin()
+  @Get('export')
+  getExport(@Query('from') from: string, @Query('to') to: string) {
+    return this.reservationsService.getExport(from, to);
+  }
+
   @Get('light-config')
   getLightConfig(@Query('date') date: string) {
     return this.reservationsService.getLightConfig(date);

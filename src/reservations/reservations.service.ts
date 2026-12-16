@@ -16,6 +16,7 @@ import {
   chileWeekBoundsFromStr,
   monthBoundsUTC,
 } from '../common/dates';
+import { buildExportRows, EXPORT_MAX_DAYS } from './reservations-export';
 
 const HIGH_DEMAND_SLOTS: Record<string, string[]> = {
   verano: ['07:45', '09:30', '18:15', '20:00'],
@@ -275,6 +276,107 @@ export class ReservationsService {
       },
       orderBy: [{ date: 'asc' }, { time_slot: 'asc' }],
     });
+  }
+
+  /**
+   * Export completo de reservas entre dos fechas (inclusive), para el Excel
+   * del panel de admin. Incluye todas: normales, escuelas, desafíos, Master y
+   * canceladas. Ver `reservations-export.ts`.
+   */
+  async getExport(from: string, to: string) {
+    const re = /^\d{4}-\d{2}-\d{2}$/;
+    if (!re.test(from ?? '') || !re.test(to ?? '')) {
+      throw new BadRequestException(
+        'Indica el rango de fechas como from=YYYY-MM-DD y to=YYYY-MM-DD.',
+      );
+    }
+    const start = new Date(`${from}T00:00:00Z`);
+    const end = new Date(`${to}T00:00:00Z`);
+    if (isNaN(start.getTime()) || isNaN(end.getTime()) || end < start) {
+      throw new BadRequestException('El rango de fechas no es válido.');
+    }
+    if ((end.getTime() - start.getTime()) / 864e5 > EXPORT_MAX_DAYS) {
+      throw new BadRequestException(
+        `El rango máximo es de ${EXPORT_MAX_DAYS} días.`,
+      );
+    }
+
+    const where = { date: { gte: start, lte: end } };
+    const [reservations, lightConfigs] = await Promise.all([
+      this.prisma.reservation.findMany({
+        where,
+        include: {
+          player: {
+            select: {
+              id: true,
+              name: true,
+              email: true,
+              phone: true,
+              member_type: true,
+              parent_id: true,
+            },
+          },
+          court: { select: { name: true } },
+          master_match: {
+            select: {
+              round: true,
+              status: true,
+              score: true,
+              player1: { select: { id: true, name: true } },
+              player2: { select: { id: true, name: true } },
+              winner: { select: { name: true } },
+              group: { select: { name: true } },
+              season: { select: { name: true, category: true } },
+            },
+          },
+        },
+        orderBy: [{ date: 'asc' }, { time_slot: 'asc' }, { created_at: 'asc' }],
+      }),
+      this.prisma.lightChargeConfig.findMany({ where }),
+    ]);
+
+    const challengeIds = [
+      ...new Set(
+        reservations
+          .map((r) => r.challenge_id)
+          .filter((id): id is string => !!id),
+      ),
+    ];
+    const parentIds = [
+      ...new Set(
+        reservations
+          .map((r) => r.player?.parent_id)
+          .filter((id): id is string => !!id),
+      ),
+    ];
+    const [challenges, parents] = await Promise.all([
+      challengeIds.length
+        ? this.prisma.challenge.findMany({
+            where: { id: { in: challengeIds } },
+            select: {
+              id: true,
+              type: true,
+              status: true,
+              final_score: true,
+              winner_id: true,
+              challenger: { select: { id: true, name: true } },
+              challenged: { select: { id: true, name: true } },
+            },
+          })
+        : Promise.resolve([]),
+      parentIds.length
+        ? this.prisma.player.findMany({
+            where: { id: { in: parentIds } },
+            select: { id: true, name: true },
+          })
+        : Promise.resolve([]),
+    ]);
+
+    return {
+      from,
+      to,
+      rows: buildExportRows(reservations, challenges, lightConfigs, parents),
+    };
   }
 
   async getPlayerReservations(playerId: string) {
