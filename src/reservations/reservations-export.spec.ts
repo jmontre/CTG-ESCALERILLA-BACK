@@ -4,7 +4,11 @@ import { PrismaService } from '../prisma/prisma.service';
 import { AppLogger } from '../common/app.logger';
 import { NotificationsService } from '../notifications/notifications.service';
 import { AchievementsService } from '../achievements/achievements.service';
-import { buildExportRows, chileDateTime } from './reservations-export';
+import {
+  buildExportRows,
+  chileDateTime,
+  pairModifications,
+} from './reservations-export';
 
 const base = {
   id: 'r1',
@@ -170,5 +174,94 @@ describe('ReservationsService.getExport — rango', () => {
     await expect(
       service.getExport('2026-12-15', '2026-12-01'),
     ).rejects.toThrow();
+  });
+});
+
+describe('modificaciones y quién canceló', () => {
+  const slot = (id: string, date: string, time: string, court: string) => ({
+    id,
+    player_id: 'p1',
+    date: new Date(`${date}T00:00:00Z`),
+    time_slot: time,
+    court: { name: court },
+  });
+
+  it('une la original con la nueva creada en el mismo instante', () => {
+    const t = new Date('2026-12-09T15:00:00.120Z');
+    const links = pairModifications(
+      [{ ...slot('old', '2026-12-10', '20:00', 'Cancha 1'), cancelled_at: t }],
+      [
+        // otra reserva del mismo socio, lejos en el tiempo: no se une
+        {
+          ...slot('otra', '2026-12-20', '09:30', 'Cancha 2'),
+          created_at: new Date('2026-12-09T18:00:00Z'),
+        },
+        {
+          ...slot('new', '2026-12-12', '18:15', 'Cancha 2'),
+          created_at: new Date('2026-12-09T15:00:00.180Z'),
+        },
+      ],
+    );
+    expect(links.from.get('new')?.id).toBe('old');
+    expect(links.to.get('old')?.id).toBe('new');
+    expect(links.from.has('otra')).toBe(false);
+
+    const rows = buildExportRows(
+      [
+        {
+          ...base,
+          id: 'old',
+          status: 'cancelled',
+          cancelled_at: t,
+          cancel_reason: 'Modificada por jugador',
+        },
+        {
+          ...base,
+          id: 'new',
+          date: new Date('2026-12-12T00:00:00Z'),
+          time_slot: '18:15',
+          court: { name: 'Cancha 2' },
+          status: 'active',
+        },
+      ],
+      [],
+      [],
+      [],
+      links,
+    );
+    expect(rows[0].modified_to).toBe('2026-12-12 18:15 · Cancha 2');
+    expect(rows[0].cancelled_by).toBe('Ana Soto (socio)');
+    expect(rows[1].modified_from).toBe('2026-12-10 20:00 · Cancha 1');
+    expect(rows[1].cancelled_by).toBe('');
+  });
+
+  it('distingue socio, administrador y sistema', () => {
+    const at = new Date('2026-12-10T20:00:00Z'); // 17:00 Chile, 3 h antes del turno de las 20:00
+    const rows = buildExportRows(
+      [
+        { ...base, status: 'cancelled', cancelled_at: at, cancel_reason: null },
+        {
+          ...base,
+          status: 'cancelled',
+          cancelled_at: at,
+          cancel_reason: 'Lluvia',
+        },
+        {
+          ...base,
+          status: 'cancelled',
+          cancelled_at: at,
+          cancel_reason: 'Partido completado',
+        },
+      ],
+      [],
+      [],
+      [],
+    );
+    expect(rows.map((r) => r.cancelled_by)).toEqual([
+      'Ana Soto (socio)',
+      'Administrador',
+      'Sistema (partido terminado)',
+    ]);
+    expect(rows[0].cancel_hours_before).toBe(3);
   });
 });

@@ -16,7 +16,12 @@ import {
   chileWeekBoundsFromStr,
   monthBoundsUTC,
 } from '../common/dates';
-import { buildExportRows } from './reservations-export';
+import {
+  buildExportRows,
+  MODIFIED_REASON,
+  MODIFY_PAIR_WINDOW_MS,
+  pairModifications,
+} from './reservations-export';
 
 const HIGH_DEMAND_SLOTS: Record<string, string[]> = {
   verano: ['07:45', '09:30', '18:15', '20:00'],
@@ -384,8 +389,85 @@ export class ReservationsService {
     return {
       from: from ?? null,
       to: to ?? null,
-      rows: buildExportRows(reservations, challenges, lightConfigs, parents),
+      rows: buildExportRows(
+        reservations,
+        challenges,
+        lightConfigs,
+        parents,
+        await this.findModificationLinks(reservations),
+      ),
     };
+  }
+
+  /**
+   * Une las reservas del export con su otra mitad de una modificación, aunque
+   * esa otra mitad caiga fuera del rango pedido. No hay columna que las ligue:
+   * se reconocen porque `modify` cancela una y crea la otra en el mismo
+   * instante (ver `pairModifications`).
+   */
+  private async findModificationLinks(
+    rows: {
+      id: string;
+      player_id: string;
+      created_at: Date;
+      cancel_reason: string | null;
+    }[],
+  ) {
+    if (rows.length === 0) return pairModifications([], []);
+    const playerIds = [...new Set(rows.map((r) => r.player_id))];
+    const slot = {
+      id: true,
+      player_id: true,
+      date: true,
+      time_slot: true,
+      court: { select: { name: true } },
+    } as const;
+
+    // Originales: las del rango canceladas por modificación, y las de fuera
+    // del rango que pudieron dar origen a una reserva del rango.
+    const minCreated = Math.min(...rows.map((r) => r.created_at.getTime()));
+    const maxCreated = Math.max(...rows.map((r) => r.created_at.getTime()));
+    const modified = await this.prisma.reservation.findMany({
+      where: {
+        player_id: { in: playerIds },
+        cancel_reason: MODIFIED_REASON,
+        OR: [
+          {
+            id: {
+              in: rows
+                .filter((r) => r.cancel_reason === MODIFIED_REASON)
+                .map((r) => r.id),
+            },
+          },
+          {
+            cancelled_at: {
+              gte: new Date(minCreated - MODIFY_PAIR_WINDOW_MS),
+              lte: new Date(maxCreated + MODIFY_PAIR_WINDOW_MS),
+            },
+          },
+        ],
+      },
+      select: { ...slot, cancelled_at: true },
+    });
+    if (modified.length === 0) return pairModifications([], []);
+
+    // Nuevas: del mismo jugador, creadas en el mismo instante que se canceló
+    // cada original.
+    const candidates = await this.prisma.reservation.findMany({
+      where: {
+        OR: modified
+          .filter((m) => m.cancelled_at)
+          .map((m) => ({
+            player_id: m.player_id,
+            created_at: {
+              gte: new Date(m.cancelled_at.getTime() - MODIFY_PAIR_WINDOW_MS),
+              lte: new Date(m.cancelled_at.getTime() + MODIFY_PAIR_WINDOW_MS),
+            },
+          })),
+      },
+      select: { ...slot, created_at: true },
+    });
+    return pairModifications(modified, candidates);
   }
 
   async getPlayerReservations(playerId: string) {

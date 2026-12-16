@@ -252,6 +252,7 @@ La temporada activa se lee de `SystemConfig` key `"season"` (`"verano"` | `"invi
 - **Cancelación tardía** (< 4.5 horas = 3 turnos antes): se permite, pero el turno cuenta como usado. Se detecta por el string exacto `cancel_reason = 'Cancelación tardía - turno descontado'` (las queries de cupo filtran por ese literal — no cambiarlo).
 - **Semana = lunes-domingo Chile** (`chileWeekBoundsFromStr`). El reset del lunes no actualiza nada en DB: el límite se recalcula dinámicamente contra el rango de la semana.
 - **Modificar reserva** (`PATCH /reservations/:id/modify`): cancela la antigua (`cancel_reason: 'Modificada por jugador'`, no cuenta como tardía), crea la nueva, y si falla **restaura la antigua** (rollback manual).
+- **Export (`GET /reservations/export`)**: no hay columna que ligue la reserva modificada con la nueva ni quién canceló. El export los deduce (`reservations-export.ts`): la nueva es la del mismo socio creada en el mismo instante en que se canceló la original (`pairModifications`, margen 1 min); quién canceló sale del `cancel_reason` (`cancelledBy`: sin motivo/tardía/modificada = el socio dueño, porque `cancel` exige ser el dueño; 'Partido completado' = sistema; el resto = admin). **Al agregar un camino nuevo que cancele reservas, usar un motivo fijo y sumarlo a `cancelledBy`.**
 
 ### Bloqueos y Cobro de Luz
 
