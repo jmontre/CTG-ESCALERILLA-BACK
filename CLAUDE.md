@@ -279,6 +279,8 @@ Los rangos de categoría salen de `common/ladder.ts` según el `category_scheme`
 
 **Respuesta pública**: playoff, semifinal y final van en `masterSeason.matches` (`ROUNDS_OUTSIDE_GROUPS`); los de grupo en `groups[].matches`. El playoff faltaba ahí y la página no podía mostrarlo.
 
+**Anuncio de finales y votación de favorito** (`master/master-finals.service.ts`): `GET /master/finals` es **público** (semis y finales de la temporada abierta, solo nombre y avatar; una categoría sin final todavía sale con `final: null` = "por definir"). `GET /master/finals/votes` y `POST /master/finals/:matchId/vote` piden sesión: un voto por socio y final (`master_final_votes`, único `match_id + voter_id`), se puede cambiar hasta que la final tenga resultado. Las rutas `finals*` van antes de `:category` en el controller.
+
 Flujo automático: playoff → round robin (al completarse los 4 playoffs) → semifinales (al completar todos los partidos de grupo; cruces 1A-2B / 1B-2A) → final (al completar ambas semis). Estados de season: `playoffs → active → semifinals → final → completed`.
 
 **Doble confirmación de resultados**: `submitPlayerResult` (jugador) guarda en `master_matches.player1_result`/`player2_result` (Json). Si ambos coinciden → procesa; si difieren → `disputed`; el admin resuelve con `POST /master/matches/:id/result`. (Estos campos y la migración correspondiente existen desde el saneamiento de junio 2026 — antes el flujo de jugador estaba roto.)

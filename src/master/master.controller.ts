@@ -15,10 +15,16 @@ import { ReplacePlayoffPlayerDto } from './dto/replace-playoff-player.dto';
 import { ReplaceGroupPlayerDto } from './dto/replace-group-player.dto';
 import { UpdateMasterDatesDto } from './dto/update-master-dates.dto';
 import { Admin } from '../auth/admin.decorator';
+import { Public } from '../auth/public.decorator';
+import { MasterFinalsService } from './master-finals.service';
+import { VoteFinalDto } from './dto/vote-final.dto';
 
 @Controller('master')
 export class MasterController {
-  constructor(private masterService: MasterService) {}
+  constructor(
+    private masterService: MasterService,
+    private finalsService: MasterFinalsService,
+  ) {}
 
   /** Cuadros de una temporada (`?season=2026-1`). Sin parámetro, la abierta. */
   @Get()
@@ -33,6 +39,32 @@ export class MasterController {
   @Get('seasons')
   seasons() {
     return this.masterService.seasons();
+  }
+
+  /**
+   * Anuncio de finales de la temporada abierta (semis jugadas y finalistas).
+   * Público: es lo mismo que se publica en el grupo del club. Las rutas
+   * `finals*` van ANTES de `:category` o esa ruta se las come.
+   */
+  @Public()
+  @Get('finals')
+  finals() {
+    return this.finalsService.finals();
+  }
+
+  /** Votación de favorito: solo socios con sesión. */
+  @Get('finals/votes')
+  finalVotes(@Req() req: any) {
+    return this.finalsService.votes(req.user.sub);
+  }
+
+  @Post('finals/:matchId/vote')
+  voteFinal(
+    @Param('matchId') matchId: string,
+    @Req() req: any,
+    @Body() body: VoteFinalDto,
+  ) {
+    return this.finalsService.vote(matchId, req.user.sub, body.player_id);
   }
 
   @Get(':category')
