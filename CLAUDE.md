@@ -14,6 +14,14 @@ Existe también `ONBOARDING.md` (guía para colaboradores que vienen de PHP/Word
 
 ---
 
+## Autoría de commits y PRs (regla)
+
+- Todos los commits van **a nombre de Javier** (`Javier Montre Morales <129193992+jmontre@users.noreply.github.com>`).
+- **Nunca** agregar líneas `Co-Authored-By`, `Claude-Session` ni ninguna otra atribución a Claude/IA en commits.
+- Las descripciones de PR tampoco llevan firma ni atribución a Claude ("Generated with Claude Code", links de sesión, etc.).
+
+---
+
 ## Comandos
 
 ```bash
@@ -278,6 +286,8 @@ Los rangos de categoría salen de `common/ladder.ts` según el `category_scheme`
 **Reemplazo en el playoff** (`PATCH /master/matches/:id/replace-player`, admin): cuando un jugador avisa que no puede jugar, la comisión pone a otro. Solo en partidos de playoff `pending` sin resultado reportado, y el reemplazante no puede estar en ningún cuadro de la temporada. Hereda el lugar del que sale en el sembrado. Si la reserva la había hecho quien sale, se cancela y se libera la fecha; si la hizo el rival, se mantiene con el nombre nuevo.
 
 **Respuesta pública**: playoff, semifinal y final van en `masterSeason.matches` (`ROUNDS_OUTSIDE_GROUPS`); los de grupo en `groups[].matches`. El playoff faltaba ahí y la página no podía mostrarlo.
+
+**Anuncio de finales y votación de favorito** (`master/master-finals.service.ts`): `GET /master/finals` es **público** (semis y finales de la temporada abierta, solo nombre y avatar; una categoría sin final todavía sale con `final: null` = "por definir"). `GET /master/finals/votes` y `POST /master/finals/:matchId/vote` piden sesión: un voto por socio y final (`master_final_votes`, único `match_id + voter_id`), se puede cambiar hasta que la final tenga resultado. Las rutas `finals*` van antes de `:category` en el controller.
 
 Flujo automático: playoff → round robin (al completarse los 4 playoffs) → semifinales (al completar todos los partidos de grupo; cruces 1A-2B / 1B-2A) → final (al completar ambas semis). Estados de season: `playoffs → active → semifinals → final → completed`.
 
