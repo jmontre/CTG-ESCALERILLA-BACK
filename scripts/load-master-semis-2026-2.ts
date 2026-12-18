@@ -13,7 +13,8 @@
  *
  * Qué hace, por categoría:
  *   1. Si el cuadro no tiene semifinales, las crea con los cruces que se
- *      jugaron y deja el cuadro en `semifinals`.
+ *      jugaron (o, si no se sabe el rival, con uno sacado de los grupos) y deja
+ *      el cuadro en `semifinals`.
  *   2. Carga cada resultado con `MasterService.submitResult`, el MISMO camino
  *      que el admin desde la app: al completar las dos semis el servicio arma
  *      la final solo (y deja el cuadro en `final`).
@@ -32,11 +33,14 @@ const SEASON_SLUG = '2026-2';
 
 interface SemiRow {
   category: string;
-  /** Los dos jugadores, en cualquier orden. */
-  players: [string, string];
-  /** null = la semi todavía no se juega: se crea sin resultado. */
-  winner: string | null;
-  score: string | null;
+  /**
+   * Los dos jugadores, en cualquier orden. El rival en null = no se sabe
+   * contra quién jugó: se toma de los grupos (ver `rivalFromGroups`).
+   */
+  players: [string, string | null];
+  /** Siempre el que llegó a la final. */
+  winner: string;
+  score: string;
 }
 
 const SEMIS: SemiRow[] = [
@@ -44,6 +48,10 @@ const SEMIS: SemiRow[] = [
   { category: 'A', players: ['Ismael Soto', 'JP Morales'], winner: 'Ismael Soto', score: '6-0, 6-4' },
   { category: 'B', players: ['Robert Quezada', 'José Silva'], winner: 'Robert Quezada', score: '7-5, 6-3' },
   { category: 'B', players: ['Carlos Becerra', 'Alonso Becerra'], winner: 'Carlos Becerra', score: '6-4, 1-6, 10-5' },
+  // C: la comisión pidió solo dejar a los finalistas como ganadores de su semi,
+  // sin importar el rival ni el marcador (quedaban partidos de grupo sin jugar).
+  { category: 'C', players: ['Gerardo Pérez', null], winner: 'Gerardo Pérez', score: 'W.O.' },
+  { category: 'C', players: ['Gonzalo Carbacho', null], winner: 'Gonzalo Carbacho', score: 'W.O.' },
 ];
 
 const prisma = new PrismaClient();
@@ -54,7 +62,8 @@ const master = new MasterService(prisma as unknown as PrismaService);
  * load-master-results.ts: mismo primer nombre (o inicial, para "JP") y al
  * menos otra palabra en común.
  */
-function sameName(list: string, db: string): boolean {
+function sameName(list: string | null, db: string): boolean {
+  if (!list) return false;
   const a = normalizeName(list);
   const b = normalizeName(db);
   const firstOk = a[0] === b[0] || (a[0].length <= 2 && b[0].startsWith(a[0][0]));
@@ -101,15 +110,45 @@ async function main() {
       return all.length === 1 ? all[0] : null;
     };
 
+    /**
+     * Rival de un finalista cuando no se sabe contra quién jugó: el mejor de la
+     * tabla del OTRO grupo (victorias, diferencia de sets, sets ganados) que no
+     * sea finalista ni esté ya en otra semi. Mismo espíritu del cruce 1A-2B.
+     */
+    const finalistIds = new Set<string>();
+    const used = new Set<string>();
+    const rivalFromGroups = (finalist: { id: string }) => {
+      const own = cuadro.groups.find((g) => g.players.some((p) => p.player_id === finalist.id));
+      const others = cuadro.groups.filter((g) => g !== own);
+      const ranked = others
+        .flatMap((g) => g.players)
+        .filter((p) => !finalistIds.has(p.player_id) && !used.has(p.player_id))
+        .sort(
+          (a, b) =>
+            b.wins - a.wins ||
+            b.sets_won - b.sets_lost - (a.sets_won - a.sets_lost) ||
+            b.sets_won - a.sets_won,
+        );
+      return ranked[0]?.player ?? null;
+    };
+
     // 1. Crear las semis si no existen
     let semis = await prisma.masterMatch.findMany({
       where: { season_id: cuadro.id, round: 'semifinal' },
       include: { player1: true, player2: true },
     });
     if (semis.length === 0) {
-      const pairs = rows.map((r) => [find(r.players[0]), find(r.players[1])] as const);
+      const first = rows.map((r) => find(r.players[0]));
+      first.forEach((p) => p && finalistIds.add(p.id));
+      const pairs = rows.map((r, i) => {
+        const p1 = first[i];
+        const p2 = r.players[1] ? find(r.players[1]) : p1 ? rivalFromGroups(p1) : null;
+        if (p1) used.add(p1.id);
+        if (p2) used.add(p2.id);
+        return [p1, p2] as const;
+      });
       const missing = rows.flatMap((r, i) =>
-        r.players.filter((_, j) => !pairs[i][j]),
+        r.players.map((n, j) => (pairs[i][j] ? null : n ?? 'rival desde los grupos')).filter(Boolean),
       );
       if (missing.length) {
         console.log(`  ❌ no encontré en los grupos (o hay más de uno): ${missing.join(', ')}. No se crea nada.`);
@@ -145,17 +184,14 @@ async function main() {
 
     // 2. Cargar resultados
     for (const row of rows) {
-      const match = semis.find(
-        (m) =>
-          (sameName(row.players[0], m.player1.name) && sameName(row.players[1], m.player2.name)) ||
-          (sameName(row.players[1], m.player1.name) && sameName(row.players[0], m.player2.name)),
+      const match = semis.find((m) =>
+        row.players[1]
+          ? (sameName(row.players[0], m.player1.name) && sameName(row.players[1], m.player2.name)) ||
+            (sameName(row.players[1], m.player1.name) && sameName(row.players[0], m.player2.name))
+          : sameName(row.players[0], m.player1.name) || sameName(row.players[0], m.player2.name),
       );
       if (!match) {
-        console.log(`  ⚠️  no encontré la semi ${row.players[0]} vs ${row.players[1]}`);
-        continue;
-      }
-      if (!row.winner || !row.score) {
-        console.log(`  · semi por jugar: ${match.player1.name} vs ${match.player2.name}`);
+        console.log(`  ⚠️  no encontré la semi ${row.players[0]} vs ${row.players[1] ?? '(rival)'}`);
         continue;
       }
       if (match.status === 'completed') {
