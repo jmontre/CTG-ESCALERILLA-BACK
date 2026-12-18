@@ -177,20 +177,61 @@ describe('AdminChallengesService.resolveChallenge — una sola vez', () => {
     expect(whatsappService.sendGroupMessage).not.toHaveBeenCalled();
   });
 
-  it('en uno completado no deja cambiar el ganador en silencio', async () => {
-    // Darlo vuelta exigiría revertir estadísticas y posiciones del resultado
-    // anterior; aplicarlo encima dejaba dos victorias y dos derrotas contadas.
+  it('en uno completado, con otro ganador, deshace el resultado anterior y aplica el nuevo', async () => {
     const x = await build({
       ...base,
       status: 'completed',
       winner_id: PINILLA,
       final_score: '6-3, 6-7, 10-4',
+      created_at: new Date(),
+      resolved_at: new Date(),
+    });
+    (x.rules as any).findWinMovement = jest
+      .fn()
+      .mockResolvedValue({ kind: 'none' });
+    (x.rules as any).revertWinMovement = jest.fn();
+    (x.rules as any).revertStats = jest.fn();
+    x.prisma.player = { findMany: jest.fn().mockResolvedValue([]) };
+
+    await x.service.resolveChallenge('c1', PINEDA, '3-6, 7-6, 4-10');
+
+    const claim = x.prisma.challenge.updateMany.mock.calls[0][0];
+    expect(claim.where).toEqual({ id: 'c1', status: 'completed', winner_id: PINILLA });
+    const r: any = x.rules;
+    // Orden: claim → deshacer lo viejo → aplicar lo nuevo.
+    expect(r.revertStats).toHaveBeenCalledWith(PINILLA, PINEDA);
+    expect(r.revertWinMovement.mock.invocationCallOrder[0]).toBeLessThan(
+      r.processWin.mock.invocationCallOrder[0],
+    );
+    expect(r.revertStats.mock.invocationCallOrder[0]).toBeLessThan(
+      r.updateStats.mock.invocationCallOrder[0],
+    );
+    expect(r.processWin).toHaveBeenCalledWith('c1', PINEDA, PINILLA);
+    expect(r.updateStats).toHaveBeenCalledTimes(1);
+  });
+
+  it('si la escalerilla cambió desde ese partido, pregunta antes de tocar nada', async () => {
+    const x = await build({
+      ...base,
+      status: 'completed',
+      winner_id: PINILLA,
+      final_score: '6-3, 6-7, 10-4',
+      created_at: new Date(),
+      resolved_at: new Date(),
+    });
+    (x.rules as any).findWinMovement = jest.fn().mockResolvedValue({
+      kind: 'swap',
+      from: 5,
+      to: 2,
+      clean: false,
+      reason: 'La escalerilla cambió.',
+      movedIds: [],
     });
 
     await expect(
       x.service.resolveChallenge('c1', PINEDA, '3-6, 7-6, 4-10'),
-    ).rejects.toThrow(/Anúlalo/);
+    ).rejects.toThrow(ConflictException);
     nadaSeAplico(x);
-    expect(x.prisma.challenge.update).not.toHaveBeenCalled();
+    expect(x.prisma.challenge.updateMany).not.toHaveBeenCalled();
   });
 });

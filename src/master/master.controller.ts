@@ -12,11 +12,19 @@ import {
 } from '@nestjs/common';
 import { MasterService } from './master.service';
 import { ReplacePlayoffPlayerDto } from './dto/replace-playoff-player.dto';
+import { ReplaceGroupPlayerDto } from './dto/replace-group-player.dto';
+import { UpdateMasterDatesDto } from './dto/update-master-dates.dto';
 import { Admin } from '../auth/admin.decorator';
+import { Public } from '../auth/public.decorator';
+import { MasterFinalsService } from './master-finals.service';
+import { VoteFinalDto } from './dto/vote-final.dto';
 
 @Controller('master')
 export class MasterController {
-  constructor(private masterService: MasterService) {}
+  constructor(
+    private masterService: MasterService,
+    private finalsService: MasterFinalsService,
+  ) {}
 
   /** Cuadros de una temporada (`?season=2026-1`). Sin parámetro, la abierta. */
   @Get()
@@ -31,6 +39,32 @@ export class MasterController {
   @Get('seasons')
   seasons() {
     return this.masterService.seasons();
+  }
+
+  /**
+   * Anuncio de finales de la temporada abierta (semis jugadas y finalistas).
+   * Público: es lo mismo que se publica en el grupo del club. Las rutas
+   * `finals*` van ANTES de `:category` o esa ruta se las come.
+   */
+  @Public()
+  @Get('finals')
+  finals() {
+    return this.finalsService.finals();
+  }
+
+  /** Votación de favorito: solo socios con sesión. */
+  @Get('finals/votes')
+  finalVotes(@Req() req: any) {
+    return this.finalsService.votes(req.user.sub);
+  }
+
+  @Post('finals/:matchId/vote')
+  voteFinal(
+    @Param('matchId') matchId: string,
+    @Req() req: any,
+    @Body() body: VoteFinalDto,
+  ) {
+    return this.finalsService.vote(matchId, req.user.sub, body.player_id);
   }
 
   @Get(':category')
@@ -112,6 +146,30 @@ export class MasterController {
   }
 
   /**
+   * PATCH /master/matches/:id/result
+   * Corregir el resultado de un partido ya completado (admin)
+   */
+  @Admin()
+  @Patch('matches/:id/result')
+  editResult(
+    @Param('id') id: string,
+    @Body() body: { winner_id: string; score: string },
+  ) {
+    return this.masterService.editResult(id, body.winner_id, body.score);
+  }
+
+  /**
+   * DELETE /master/matches/:id/result
+   * Borrar el resultado de un partido: vuelve a pendiente (admin)
+   */
+  @Admin()
+  @Delete('matches/:id/result')
+  clearResult(@Param('id') id: string, @Query('player') player?: string) {
+    // Con ?player=<id> borra solo lo que ingresó ese jugador.
+    return this.masterService.clearResult(id, player || undefined);
+  }
+
+  /**
    * PATCH /master/matches/:id/replace-player
    * Reemplazar a un jugador del playoff que no puede jugar (admin)
    */
@@ -126,6 +184,31 @@ export class MasterController {
       body.old_player_id,
       body.new_player_id,
     );
+  }
+
+  /**
+   * PATCH /master/groups/:id/replace-player
+   * Reemplazar a un jugador del round robin ya comenzado (admin). Sus partidos
+   * jugados quedan; los pendientes pasan al reemplazante.
+   */
+  @Admin()
+  @Patch('groups/:id/replace-player')
+  replaceGroupPlayer(
+    @Param('id') id: string,
+    @Body() body: ReplaceGroupPlayerDto,
+  ) {
+    return this.masterService.replaceGroupPlayer(
+      id,
+      body.old_player_id,
+      body.new_player_id,
+    );
+  }
+
+  /** PATCH /master/:id/dates — cambiar fechas de un cuadro ya generado (admin). */
+  @Admin()
+  @Patch(':id/dates')
+  updateDates(@Param('id') id: string, @Body() body: UpdateMasterDatesDto) {
+    return this.masterService.updateDates(id, body);
   }
 
   @Admin()

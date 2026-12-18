@@ -71,6 +71,11 @@ export const MASTER_PUBLIC_PLAYER_SELECT: Prisma.PlayerSelect = {
   member_type: true,
 };
 
+/** Cruce sin orden (quién es player1 da lo mismo). */
+function pairKey(a: string, b: string) {
+  return [a, b].sort().join('+');
+}
+
 @Injectable()
 export class MasterService {
   constructor(private prisma: PrismaService) {}
@@ -871,6 +876,508 @@ export class MasterService {
     return this.processMasterResult(matchId, winnerId, score);
   }
 
+  // ─────────────── Corrección de resultados (admin) ───────────────
+
+  /** Un partido "ya se jugó" si tiene resultado o alguien lo ingresó. */
+  private isPlayed(m: {
+    status: string;
+    player1_result: Prisma.JsonValue | null;
+    player2_result: Prisma.JsonValue | null;
+  }) {
+    return (
+      m.status === 'completed' ||
+      m.status === 'disputed' ||
+      m.player1_result != null ||
+      m.player2_result != null
+    );
+  }
+
+  /** Suma (sign 1) o resta (sign -1) un partido de grupo a la tabla. */
+  private async applyGroupStats(
+    match: { group_id: string | null; player1_id: string; player2_id: string },
+    winnerId: string,
+    score: string | null,
+    sign: 1 | -1,
+  ) {
+    if (!match.group_id) return;
+    const loserId =
+      winnerId === match.player1_id ? match.player2_id : match.player1_id;
+    const { setsWinner, setsLoser } = this.parseSets(
+      score ?? '',
+      winnerId === match.player1_id,
+    );
+    await this.prisma.masterGroupPlayer.updateMany({
+      where: { group_id: match.group_id, player_id: winnerId },
+      data: {
+        wins: { increment: sign },
+        sets_won: { increment: sign * setsWinner },
+        sets_lost: { increment: sign * setsLoser },
+      },
+    });
+    await this.prisma.masterGroupPlayer.updateMany({
+      where: { group_id: match.group_id, player_id: loserId },
+      data: {
+        losses: { increment: sign },
+        sets_won: { increment: sign * setsLoser },
+        sets_lost: { increment: sign * setsWinner },
+      },
+    });
+  }
+
+  /** Borra partidos de la fase siguiente que ya no corresponden, liberando su cancha. */
+  private async dropMatches(ids: string[], reason: string) {
+    if (ids.length === 0) return;
+    await this.prisma.reservation.updateMany({
+      where: { master_match_id: { in: ids }, status: 'active' },
+      data: {
+        status: 'cancelled',
+        cancelled_at: new Date(),
+        cancel_reason: reason,
+      },
+    });
+    await this.prisma.masterMatch.deleteMany({ where: { id: { in: ids } } });
+  }
+
+  /** Deshace el round robin entero (grupos, tablas y partidos). */
+  private async dropGroups(seasonId: string, reason: string) {
+    const groupMatches = await this.prisma.masterMatch.findMany({
+      where: { season_id: seasonId, round: 'group' },
+      select: { id: true },
+    });
+    await this.dropMatches(
+      groupMatches.map((m) => m.id),
+      reason,
+    );
+    const groups = await this.prisma.masterGroup.findMany({
+      where: { season_id: seasonId },
+      select: { id: true },
+    });
+    await this.prisma.masterGroupPlayer.deleteMany({
+      where: { group_id: { in: groups.map((g) => g.id) } },
+    });
+    await this.prisma.masterGroup.deleteMany({
+      where: { season_id: seasonId },
+    });
+  }
+
+  /**
+   * Cruces de semifinal que saldrían de las tablas de grupo, aplicando en
+   * memoria un cambio a un partido (`delta`). Mismo criterio que
+   * `checkAndGenerateSemifinals`: victorias y después sets ganados.
+   */
+  private async semiPairsWith(
+    seasonId: string,
+    delta?: {
+      match: {
+        group_id: string | null;
+        player1_id: string;
+        player2_id: string;
+      };
+      oldWinnerId: string | null;
+      oldScore: string | null;
+      newWinnerId: string;
+      newScore: string;
+    },
+  ): Promise<string[]> {
+    const groups = await this.prisma.masterGroup.findMany({
+      where: { season_id: seasonId },
+      orderBy: { created_at: 'asc' },
+      include: { players: { orderBy: { created_at: 'asc' } } },
+    });
+    const table = groups.map((g) => g.players.map((p) => ({ ...p })));
+    const bump = (winnerId: string, score: string | null, sign: 1 | -1) => {
+      if (!delta?.match.group_id) return;
+      const gi = groups.findIndex((g) => g.id === delta.match.group_id);
+      if (gi === -1) return;
+      const loserId =
+        winnerId === delta.match.player1_id
+          ? delta.match.player2_id
+          : delta.match.player1_id;
+      const { setsWinner, setsLoser } = this.parseSets(
+        score ?? '',
+        winnerId === delta.match.player1_id,
+      );
+      for (const p of table[gi]) {
+        if (p.player_id === winnerId) {
+          p.wins += sign;
+          p.sets_won += sign * setsWinner;
+        } else if (p.player_id === loserId) {
+          p.losses += sign;
+          p.sets_won += sign * setsLoser;
+        }
+      }
+    };
+    if (delta) {
+      if (delta.oldWinnerId) bump(delta.oldWinnerId, delta.oldScore, -1);
+      bump(delta.newWinnerId, delta.newScore, 1);
+    }
+    if (table.length < 2) return [];
+    const top2 = table.map((players) =>
+      [...players]
+        .sort((a, b) => b.wins - a.wins || b.sets_won - a.sets_won)
+        .slice(0, 2)
+        .map((p) => p.player_id),
+    );
+    const [a, b] = top2;
+    return [pairKey(a[0], b[1]), pairKey(b[0], a[1])].sort();
+  }
+
+  /**
+   * Revisa qué le pasa a la fase siguiente si se corrige (o borra) el
+   * resultado de un partido, y lo deja listo:
+   *  · Si la fase siguiente no cambia, no se toca.
+   *  · Si cambia y nadie la jugó todavía, se borra (y se vuelve a armar sola
+   *    cuando corresponda).
+   *  · Si cambia y ya se jugó algún partido de ella, se rechaza: hay que
+   *    borrar primero esos resultados, de adelante hacia atrás.
+   *
+   * Devuelve una función que aplica el borrado; se llama recién después de
+   * validar todo, para no dejar el cuadro a medio cambiar.
+   */
+  private async planDownstream(
+    match: {
+      id: string;
+      season_id: string;
+      round: string;
+      group_id: string | null;
+      player1_id: string;
+      player2_id: string;
+      winner_id: string | null;
+      score: string | null;
+      status: string;
+    },
+    change: { winnerId: string; score: string } | null, // null = borrar
+  ): Promise<{ apply: () => Promise<void>; note?: string }> {
+    const nothing = { apply: async () => {} };
+    const seasonId = match.season_id;
+    const reason = 'Resultado del Master corregido';
+    const winnerChanged = !change || change.winnerId !== match.winner_id;
+
+    const laterMatches = await this.prisma.masterMatch.findMany({
+      where: { season_id: seasonId },
+    });
+    const ofRound = (r: string) => laterMatches.filter((m) => m.round === r);
+    const reject = (what: string) => {
+      throw new BadRequestException(
+        `No se puede cambiar este resultado porque ${what} ya tiene resultado ingresado. ` +
+          'Bórralo primero y después corrige este partido.',
+      );
+    };
+
+    if (match.round === 'final') {
+      return {
+        apply: async () => {
+          if (!change) {
+            await this.prisma.masterSeason.update({
+              where: { id: seasonId },
+              data: { status: 'final' },
+            });
+          }
+        },
+      };
+    }
+
+    if (match.round === 'semifinal') {
+      const final = ofRound('final');
+      if (final.length === 0 || !winnerChanged) return nothing;
+      if (final.some((m) => this.isPlayed(m))) reject('la final');
+      return {
+        note: 'La final se volvió a armar con el nuevo finalista.',
+        apply: async () => {
+          await this.dropMatches(
+            final.map((m) => m.id),
+            reason,
+          );
+          await this.prisma.masterSeason.update({
+            where: { id: seasonId },
+            data: { status: 'semifinals' },
+          });
+        },
+      };
+    }
+
+    if (match.round === 'group') {
+      const semis = ofRound('semifinal');
+      if (semis.length === 0) return nothing;
+      if (change && match.status === 'completed') {
+        const expected = await this.semiPairsWith(seasonId, {
+          match,
+          oldWinnerId: match.winner_id,
+          oldScore: match.score,
+          newWinnerId: change.winnerId,
+          newScore: change.score,
+        });
+        const current = semis
+          .map((m) => pairKey(m.player1_id, m.player2_id))
+          .sort();
+        if (expected.join('|') === current.join('|')) return nothing;
+      }
+      if (semis.some((m) => this.isPlayed(m))) reject('una semifinal');
+      if (ofRound('final').some((m) => this.isPlayed(m))) reject('la final');
+      return {
+        note: 'Las semifinales se volvieron a armar con la tabla corregida.',
+        apply: async () => {
+          await this.dropMatches(
+            [...semis, ...ofRound('final')].map((m) => m.id),
+            reason,
+          );
+          await this.prisma.masterSeason.update({
+            where: { id: seasonId },
+            data: { status: 'active' },
+          });
+        },
+      };
+    }
+
+    if (match.round === 'playoff') {
+      const groupMatches = ofRound('group');
+      const groupsExist =
+        groupMatches.length > 0 ||
+        (await this.prisma.masterGroup.count({
+          where: { season_id: seasonId },
+        })) > 0;
+      if (!groupsExist || !winnerChanged) return nothing;
+      if (laterMatches.some((m) => m.round !== 'playoff' && this.isPlayed(m)))
+        reject('un partido del round robin');
+      return {
+        note: 'Los grupos del round robin se volvieron a armar con el nuevo clasificado.',
+        apply: async () => {
+          await this.dropMatches(
+            laterMatches
+              .filter((m) => m.round === 'semifinal' || m.round === 'final')
+              .map((m) => m.id),
+            reason,
+          );
+          await this.dropGroups(seasonId, reason);
+          await this.prisma.masterSeason.update({
+            where: { id: seasonId },
+            data: { status: 'playoffs' },
+          });
+        },
+      };
+    }
+
+    return nothing;
+  }
+
+  /**
+   * Borra solo lo que ingresó UN jugador (se equivocó), dejando el del otro.
+   * Solo antes de que el partido esté completado; una disputa vuelve a
+   * pendiente para que el que se equivocó lo ingrese de nuevo.
+   */
+  private async clearPlayerReport(
+    match: {
+      id: string;
+      status: string;
+      player1_id: string;
+      player2_id: string;
+      player1_result: Prisma.JsonValue | null;
+      player2_result: Prisma.JsonValue | null;
+    },
+    playerId: string,
+  ) {
+    const isP1 = playerId === match.player1_id;
+    if (!isP1 && playerId !== match.player2_id)
+      throw new BadRequestException('Ese jugador no es parte del partido.');
+    if (match.status === 'completed')
+      throw new BadRequestException(
+        'Este partido ya está completado: borra el resultado completo.',
+      );
+    if ((isP1 ? match.player1_result : match.player2_result) == null)
+      throw new BadRequestException('Ese jugador no ha ingresado resultado.');
+
+    const field = isP1 ? 'player1_result' : 'player2_result';
+    const claimed = await this.prisma.masterMatch.updateMany({
+      where: {
+        id: match.id,
+        status: match.status,
+        [field]: { not: Prisma.DbNull },
+      },
+      data: { status: 'pending', [field]: Prisma.DbNull },
+    });
+    if (claimed.count === 0)
+      throw new BadRequestException(
+        'Este resultado acaba de cambiar. Recarga y vuelve a intentarlo.',
+      );
+
+    const player = await this.prisma.player.findUnique({
+      where: { id: playerId },
+      select: { name: true, phone: true },
+    });
+    this.notifyAsync(async () => {
+      await this.sendWsp(
+        player?.phone,
+        `🏆 *Master CTG*\n\nLa comisión borró el resultado que ingresaste porque estaba mal. Vuelve a ingresarlo en la app.`,
+      );
+    });
+    return {
+      message: `Se borró el resultado que ingresó ${player?.name ?? 'el jugador'}. Puede volver a ingresarlo.`,
+    };
+  }
+
+  /** El cuadro de una temporada ya cerrada no se corrige: el reordenamiento ya se aplicó. */
+  private async assertSeasonOpen(seasonId: string) {
+    const season = await this.prisma.masterSeason.findUnique({
+      where: { id: seasonId },
+      include: { season: { select: { status: true, name: true } } },
+    });
+    if (season?.season?.status === 'closed') {
+      throw new BadRequestException(
+        `La temporada ${season.season.name} ya está cerrada: sus resultados del Master ` +
+          'ya reordenaron la escalerilla y no se pueden corregir.',
+      );
+    }
+  }
+
+  /**
+   * Corrige el resultado de un partido ya completado (admin): cambia ganador
+   * y/o marcador, recalcula la tabla del grupo y rehace la fase siguiente si
+   * deja de corresponder.
+   */
+  async editResult(matchId: string, winnerId: string, score: string) {
+    const match = await this.prisma.masterMatch.findUnique({
+      where: { id: matchId },
+    });
+    if (!match) throw new NotFoundException('Partido no encontrado');
+    if (match.status !== 'completed' || !match.winner_id)
+      throw new BadRequestException(
+        'Este partido todavía no tiene resultado. Usa "Ingresar resultado".',
+      );
+    if (winnerId !== match.player1_id && winnerId !== match.player2_id)
+      throw new BadRequestException(
+        'El ganador no corresponde a un jugador de este partido',
+      );
+    if (!score?.trim()) throw new BadRequestException('Falta el marcador');
+    await this.assertSeasonOpen(match.season_id);
+
+    const plan = await this.planDownstream(match, { winnerId, score });
+
+    // Claim: solo una petición corrige (doble clic).
+    const claimed = await this.prisma.masterMatch.updateMany({
+      where: {
+        id: matchId,
+        status: 'completed',
+        winner_id: match.winner_id,
+        score: match.score,
+      },
+      data: { winner_id: winnerId, score },
+    });
+    if (claimed.count === 0)
+      throw new BadRequestException(
+        'Este resultado acaba de cambiar. Recarga y vuelve a intentarlo.',
+      );
+
+    if (match.round === 'group') {
+      await this.applyGroupStats(match, match.winner_id, match.score, -1);
+      await this.applyGroupStats(match, winnerId, score, 1);
+    }
+    await plan.apply();
+
+    // Si se desarmó la fase siguiente, se vuelve a armar con el dato corregido.
+    if (match.round === 'playoff')
+      await this.checkAndGenerateGroups(match.season_id);
+    if (match.round === 'group')
+      await this.checkAndGenerateSemifinals(match.season_id);
+    if (match.round === 'semifinal')
+      await this.checkAndGenerateFinal(match.season_id);
+
+    const players = await this.prisma.player.findMany({
+      where: { id: { in: [match.player1_id, match.player2_id] } },
+      select: { id: true, name: true, phone: true },
+    });
+    const winner = players.find((p) => p.id === winnerId)!;
+    const loser = players.find((p) => p.id !== winnerId)!;
+    this.notifyAsync(async () => {
+      const msg =
+        `🏆 *Master CTG — Resultado corregido*\n\n` +
+        `La comisión corrigió el partido ${winner.name} vs ${loser.name}.\n` +
+        `🥇 Ganó *${winner.name}* · 📊 Score: *${score}*`;
+      await this.sendWsp(winner.phone, msg);
+      await this.sleep(600);
+      await this.sendWsp(loser.phone, msg);
+      if (match.winner_id !== winnerId) await this.sendWspGroup(msg);
+    });
+
+    return {
+      message: 'Resultado corregido.' + (plan.note ? ` ${plan.note}` : ''),
+      winner: winner.name,
+      score,
+    };
+  }
+
+  /**
+   * Borra el resultado de un partido (admin): vuelve a pendiente, sin
+   * resultados ingresados, para que los jugadores lo vuelvan a cargar. Se
+   * descuenta de la tabla del grupo y la fase siguiente se deshace si ya se
+   * había armado (solo si nadie la jugó todavía).
+   */
+  async clearResult(matchId: string, playerId?: string) {
+    const match = await this.prisma.masterMatch.findUnique({
+      where: { id: matchId },
+    });
+    if (!match) throw new NotFoundException('Partido no encontrado');
+    if (playerId) return this.clearPlayerReport(match, playerId);
+    if (!this.isPlayed(match))
+      throw new BadRequestException(
+        'Este partido no tiene un resultado ingresado que borrar.',
+      );
+    await this.assertSeasonOpen(match.season_id);
+
+    const wasCompleted = match.status === 'completed' && !!match.winner_id;
+    const plan = wasCompleted
+      ? await this.planDownstream(match, null)
+      : { apply: async () => {}, note: undefined };
+
+    const claimed = await this.prisma.masterMatch.updateMany({
+      where: { id: matchId, status: match.status, winner_id: match.winner_id },
+      data: {
+        status: 'pending',
+        winner_id: null,
+        score: null,
+        player1_result: Prisma.DbNull,
+        player2_result: Prisma.DbNull,
+        played_at: null,
+      },
+    });
+    if (claimed.count === 0)
+      throw new BadRequestException(
+        'Este resultado acaba de cambiar. Recarga y vuelve a intentarlo.',
+      );
+
+    if (wasCompleted && match.round === 'group') {
+      await this.applyGroupStats(match, match.winner_id!, match.score, -1);
+    }
+    await plan.apply();
+
+    const players = await this.prisma.player.findMany({
+      where: { id: { in: [match.player1_id, match.player2_id] } },
+      select: { id: true, name: true, phone: true },
+    });
+    this.notifyAsync(async () => {
+      const [a, b] = players;
+      const msg =
+        `🏆 *Master CTG*\n\nLa comisión borró el resultado del partido ` +
+        `${a?.name} vs ${b?.name} porque se ingresó mal. Vuelvan a ingresarlo en la app.`;
+      for (const p of players) {
+        await this.sendWsp(p.phone, msg);
+        await this.sleep(600);
+      }
+    });
+
+    return {
+      message:
+        'Resultado borrado; el partido vuelve a estar pendiente.' +
+        (plan.note && wasCompleted
+          ? ' ' +
+            (match.round === 'playoff'
+              ? 'Los grupos del round robin se deshicieron hasta que se cargue de nuevo.'
+              : match.round === 'group'
+                ? 'Las semifinales se deshicieron hasta que se cargue de nuevo.'
+                : 'La final se deshizo hasta que se cargue de nuevo.')
+          : ''),
+    };
+  }
+
   /**
    * Cierra el playoff y arma el round robin: los 4 clasificados directos más
    * los 4 ganadores del playoff se reparten en Grupo A y Grupo B por paridad
@@ -1137,6 +1644,217 @@ export class MasterService {
         player2: { select: MASTER_PUBLIC_PLAYER_SELECT },
         winner: { select: MASTER_PUBLIC_PLAYER_SELECT },
       },
+    });
+  }
+
+  /**
+   * Reemplaza a un jugador del round robin ya comenzado (admin). Es lo que
+   * hace la comisión cuando alguien se retira a mitad de grupo y entra otro.
+   *
+   * - Los partidos que el que sale YA jugó quedan tal cual, con su nombre: el
+   *   rival se ganó ese partido y el historial tiene que decir contra quién.
+   * - El reemplazante toma su fila de la tabla del grupo CON el récord que
+   *   traía (es el mismo cupo del grupo, no un jugador nuevo con 0-0), y pasa a
+   *   jugar los partidos pendientes, donde puede fijar fecha, reservar cancha e
+   *   ingresar resultados como cualquiera.
+   * - Reservas de esos partidos: si la hizo quien sale, se cancela y la fecha
+   *   se libera; si la hizo el rival, se mantiene con el nombre nuevo.
+   */
+  async replaceGroupPlayer(
+    groupId: string,
+    oldPlayerId: string,
+    newPlayerId: string,
+  ) {
+    const group = await this.prisma.masterGroup.findUnique({
+      where: { id: groupId },
+      include: {
+        season: true,
+        players: true,
+        matches: { include: { player1: true, player2: true } },
+      },
+    });
+    if (!group) throw new NotFoundException('Grupo no encontrado');
+    if (group.season.status !== 'active')
+      throw new BadRequestException(
+        'Solo se puede reemplazar durante el round robin.',
+      );
+
+    const slot = group.players.find((gp) => gp.player_id === oldPlayerId);
+    if (!slot)
+      throw new BadRequestException(
+        'El jugador a reemplazar no está en este grupo.',
+      );
+    if (oldPlayerId === newPlayerId)
+      throw new BadRequestException('Elige a otro jugador como reemplazante.');
+
+    const outgoingMatches = group.matches.filter(
+      (m) =>
+        m.round === 'group' &&
+        (m.player1_id === oldPlayerId || m.player2_id === oldPlayerId),
+    );
+    const remaining = outgoingMatches.filter((m) => m.status !== 'completed');
+    if (remaining.length === 0)
+      throw new BadRequestException(
+        'Ese jugador ya jugó todos sus partidos del grupo: no hay nada que reemplazar.',
+      );
+    const blocked = remaining.find(
+      (m) =>
+        m.status !== 'pending' ||
+        m.player1_result !== null ||
+        m.player2_result !== null,
+    );
+    if (blocked)
+      throw new BadRequestException(
+        `El partido ${blocked.player1.name} vs ${blocked.player2.name} ya tiene un resultado ingresado o está en disputa: resuélvelo antes de reemplazar.`,
+      );
+
+    const newPlayer = await this.prisma.player.findUnique({
+      where: { id: newPlayerId },
+    });
+    if (!newPlayer || newPlayer.deactivated_at)
+      throw new BadRequestException('Jugador reemplazante no encontrado.');
+
+    // No puede estar jugando ya el Master de esta temporada: ni en un grupo ni
+    // con un partido por jugar. Quien quedó fuera en el playoff sí puede.
+    const inGroup = await this.prisma.masterGroupPlayer.findFirst({
+      where: {
+        player_id: newPlayerId,
+        group: { season: { season_id: group.season.season_id } },
+      },
+    });
+    const openMatch = await this.prisma.masterMatch.findFirst({
+      where: {
+        season: { season_id: group.season.season_id },
+        status: { not: 'completed' },
+        OR: [{ player1_id: newPlayerId }, { player2_id: newPlayerId }],
+      },
+    });
+    if (inGroup || openMatch)
+      throw new BadRequestException(
+        `${newPlayer.name} ya está jugando el Master de esta temporada.`,
+      );
+
+    const outgoing =
+      remaining[0].player1_id === oldPlayerId
+        ? remaining[0].player1
+        : remaining[0].player2;
+    const remainingIds = remaining.map((m) => m.id);
+    const reservations = await this.prisma.reservation.findMany({
+      where: { master_match_id: { in: remainingIds }, status: 'active' },
+    });
+    const cancelledMatchIds = new Set(
+      reservations
+        .filter((r) => r.player_id === oldPlayerId)
+        .map((r) => r.master_match_id),
+    );
+
+    await this.prisma.$transaction([
+      this.prisma.masterGroupPlayer.update({
+        where: { id: slot.id },
+        data: { player_id: newPlayerId },
+      }),
+      ...remaining.map((m) =>
+        this.prisma.masterMatch.update({
+          where: { id: m.id },
+          data: {
+            ...(m.player1_id === oldPlayerId
+              ? { player1_id: newPlayerId }
+              : { player2_id: newPlayerId }),
+            ...(cancelledMatchIds.has(m.id) ? { scheduled_date: null } : {}),
+          },
+        }),
+      ),
+      ...reservations.map((r) =>
+        r.player_id === oldPlayerId
+          ? this.prisma.reservation.update({
+              where: { id: r.id },
+              data: {
+                status: 'cancelled',
+                cancelled_at: new Date(),
+                cancel_reason: 'Cambio de jugador en el Master',
+              },
+            })
+          : this.prisma.reservation.update({
+              where: { id: r.id },
+              data: { partner_name: newPlayer.name },
+            }),
+      ),
+    ]);
+
+    const rivals = remaining.map((m) => ({
+      rival: m.player1_id === oldPlayerId ? m.player2 : m.player1,
+      cancelled: cancelledMatchIds.has(m.id),
+    }));
+    const category = group.season.category;
+    this.notifyAsync(async () => {
+      await this.sendWsp(
+        newPlayer.phone,
+        `🏆 *Master CTG — Categoría ${category}*\n\n` +
+          `Entras al round robin (${group.name}) en reemplazo de ${outgoing.name}.\n\n` +
+          `⚔️ Tus partidos: ${rivals.map((r) => `*${r.rival.name}*`).join(', ')}\n\n` +
+          `Coordina las fechas e ingresa los resultados en la app.`,
+      );
+      for (const { rival, cancelled } of rivals) {
+        await this.sleep(500);
+        await this.sendWsp(
+          rival.phone,
+          `🏆 *Master CTG — Categoría ${category}*\n\n` +
+            `Cambio de rival en el round robin: ${outgoing.name} no sigue.\n\n` +
+            `⚔️ Tu nuevo rival: *${newPlayer.name}*` +
+            (cancelled
+              ? `\n\nLa reserva de cancha se canceló: hay que volver a agendar.`
+              : ''),
+        );
+      }
+    });
+
+    return {
+      message: `${newPlayer.name} reemplaza a ${outgoing.name} en el ${group.name}.`,
+      replaced_matches: remaining.length,
+      kept_matches: outgoingMatches.length - remaining.length,
+      cancelled_reservations: cancelledMatchIds.size,
+    };
+  }
+
+  /**
+   * Cambia las fechas de un cuadro ya generado (admin). Llegan como
+   * `YYYY-MM-DD` y se guardan a medianoche UTC, igual que al generar.
+   */
+  async updateDates(
+    masterSeasonId: string,
+    dates: {
+      round_robin_start?: string;
+      round_robin_end?: string;
+      final_date?: string;
+    },
+  ) {
+    const season = await this.prisma.masterSeason.findUnique({
+      where: { id: masterSeasonId },
+    });
+    if (!season) throw new NotFoundException('Torneo no encontrado');
+
+    const toDay = (s?: string) =>
+      s ? new Date(`${s}T00:00:00.000Z`) : undefined;
+    const data = {
+      round_robin_start: toDay(dates.round_robin_start),
+      round_robin_end: toDay(dates.round_robin_end),
+      final_date: toDay(dates.final_date),
+    };
+    const start = data.round_robin_start ?? season.round_robin_start;
+    const end = data.round_robin_end ?? season.round_robin_end;
+    const final = data.final_date ?? season.final_date;
+    if (start && end && end < start)
+      throw new BadRequestException(
+        'El fin del round robin no puede ser antes de su inicio.',
+      );
+    if (end && final && final < end)
+      throw new BadRequestException(
+        'La final no puede ser antes del fin del round robin.',
+      );
+
+    return this.prisma.masterSeason.update({
+      where: { id: masterSeasonId },
+      data,
     });
   }
 

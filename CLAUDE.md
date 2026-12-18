@@ -14,6 +14,14 @@ Existe también `ONBOARDING.md` (guía para colaboradores que vienen de PHP/Word
 
 ---
 
+## Autoría de commits y PRs (regla)
+
+- Todos los commits van **a nombre de Javier** (`Javier Montre Morales <129193992+jmontre@users.noreply.github.com>`).
+- **Nunca** agregar líneas `Co-Authored-By`, `Claude-Session` ni ninguna otra atribución a Claude/IA en commits.
+- Las descripciones de PR tampoco llevan firma ni atribución a Claude ("Generated with Claude Code", links de sesión, etc.).
+
+---
+
 ## Comandos
 
 ```bash
@@ -92,7 +100,7 @@ export const whatsappService = new WhatsAppService();
 export const emailService = new EmailService();
 ```
 
-Se importan directamente. Es intencional: WhatsApp mantiene una sesión Puppeteer/Chromium persistente durante toda la vida del proceso (se inicializa en `main.ts` antes de `app.listen`).
+Se importan directamente. Es intencional: WhatsApp mantiene una sesión Puppeteer/Chromium persistente durante toda la vida del proceso (se inicializa en `main.ts` **después** de `app.listen`, en segundo plano, para que un WhatsApp Web que no carga no deje la API abajo).
 
 ### Autenticación: guards globales
 
@@ -170,7 +178,12 @@ if (claimed.count === 0) throw new BadRequestException('Ya no está pendiente');
 
 Implementado en `ChallengesService.reject` y `accept`, en las dos ramas de `processDoubleConfirmation` (resultado confirmado y disputa), en los tres flujos del cron (`handleNotAccepted`, `handleNotPlayed`, `handleNotConfirmed`) y en `AdminChallengesService.resolveChallenge` y `cancelOpenForPlayer`. **Toda transición que mueva posiciones o notifique va con claim**: sin él, dos requests que leyeron la fila antes de que cambiara el status corren el corrimiento, las stats y las notificaciones una vez cada una (pasó en producción: un resultado procesado 5 veces, con 5 tandas de WhatsApp). Tests: `challenges.result.spec.ts`.
 
-`resolveChallenge` (admin) no lo tenía y en sep-2026 procesó **4 resultados dos veces en una semana**: la resolución tarda varios segundos, el admin volvía a apretar el botón y la segunda petición sumaba otra victoria y otra derrota. Hoy: claim sobre el estado leído antes de cualquier efecto, y si algo falla después se **suelta el claim** (vuelve al estado anterior) para poder reintentar. Sobre un desafío **ya completado** ("Actualizar Resultado" en el panel) no se vuelve a aplicar nada: con el mismo ganador solo corrige el marcador, y cambiar de ganador se rechaza (hay que anularlo y volver a resolverlo). Tests: `admin-resolve.spec.ts`. Para detectar estadísticas infladas, comparar `players.wins/losses/total_matches` con los desafíos `completed` de la temporada abierta; la huella de un procesamiento repetido son avisos `result_confirmed` duplicados del mismo partido.
+`resolveChallenge` (admin) no lo tenía y en sep-2026 procesó **4 resultados dos veces en una semana**: la resolución tarda varios segundos, el admin volvía a apretar el botón y la segunda petición sumaba otra victoria y otra derrota. Hoy: claim sobre el estado leído antes de cualquier efecto, y si algo falla después se **suelta el claim** (vuelve al estado anterior) para poder reintentar. Sobre un desafío **ya completado** ("Editar resultado" en el panel) no se vuelve a aplicar encima: con el mismo ganador solo corrige el marcador; con otro ganador **deshace el resultado anterior y aplica el nuevo** (ver "Corrección de resultados"). Tests: `admin-resolve.spec.ts`. Para detectar estadísticas infladas, comparar `players.wins/losses/total_matches` con los desafíos `completed` de la temporada abierta; la huella de un procesamiento repetido son avisos `result_confirmed` duplicados del mismo partido.
+
+### Corrección de resultados (admin)
+
+- **Escalerilla** — `POST /admin/challenges/:id/resolve` con otro ganador sobre un desafío completado, o `DELETE /admin/challenges/:id/result` (vuelve a `accepted` sin resultados, estira `play_deadline` a 48 h si venció). Deshacer = `ChallengeRulesService.findWinMovement` + `revertWinMovement` + `revertStats`. El movimiento se identifica por la fila `challenge_won` del ganador desde `resolved_at` (por eso toda corrección vuelve a fijar `resolved_at` antes de `processWin`), y solo se devuelve si el tramo L..W sigue igual y nadie se movió después. Si no, 409 `code: 'LADDER_CHANGED'` y el panel ofrece seguir con `keepPositions` (stats sí, posiciones no). Partido de ingreso: se saca al ingresante (`LadderService.retire`) y recupera `entry_match_available`. Los logros ya otorgados **no** se quitan.
+- **Master** — `PATCH /master/matches/:id/result` (corregir) y `DELETE /master/matches/:id/result` (vuelve a `pending`). La tabla del grupo se descuenta/recalcula; la fase siguiente se rehace solo si deja de corresponder y nadie la jugó (`planDownstream`), si ya se jugó → 400 (borrar de adelante hacia atrás). Temporada cerrada → 400 (el reordenamiento ya se aplicó).
 
 ---
 
@@ -273,6 +286,8 @@ Los rangos de categoría salen de `common/ladder.ts` según el `category_scheme`
 **Reemplazo en el playoff** (`PATCH /master/matches/:id/replace-player`, admin): cuando un jugador avisa que no puede jugar, la comisión pone a otro. Solo en partidos de playoff `pending` sin resultado reportado, y el reemplazante no puede estar en ningún cuadro de la temporada. Hereda el lugar del que sale en el sembrado. Si la reserva la había hecho quien sale, se cancela y se libera la fecha; si la hizo el rival, se mantiene con el nombre nuevo.
 
 **Respuesta pública**: playoff, semifinal y final van en `masterSeason.matches` (`ROUNDS_OUTSIDE_GROUPS`); los de grupo en `groups[].matches`. El playoff faltaba ahí y la página no podía mostrarlo.
+
+**Anuncio de finales y votación de favorito** (`master/master-finals.service.ts`): `GET /master/finals` es **público** (semis y finales de la temporada abierta, solo nombre y avatar; una categoría sin final todavía sale con `final: null` = "por definir"). `GET /master/finals/votes` y `POST /master/finals/:matchId/vote` piden sesión: un voto por socio y final (`master_final_votes`, único `match_id + voter_id`), se puede cambiar hasta que la final tenga resultado. Las rutas `finals*` van antes de `:category` en el controller.
 
 Flujo automático: playoff → round robin (al completarse los 4 playoffs) → semifinales (al completar todos los partidos de grupo; cruces 1A-2B / 1B-2A) → final (al completar ambas semis). Estados de season: `playoffs → active → semifinals → final → completed`.
 
@@ -382,7 +397,11 @@ Trigger manual: `POST /cron/run` (ejecuta los dos primeros).
 ⚠️ **whatsapp-web.js se rompe cuando WhatsApp cambia su web, sin error visible.** El síntoma es `✅ Autenticado correctamente` (a veces 3 veces) y nunca `✅ WhatsApp conectado! 🎉`. La causa: tras autenticar, la librería inyecta sus módulos *dentro* de la página de Chromium (`exposeFunction`), así que si falla, el error vuelve a la página y no a Node. Mientras tanto **los mensajes se pierden**: `sendMessage`/`sendGroupMessage` devuelven `false` si no está `ready`, no hacen cola.
 - Pasó en sep-2026: la 1.34.6 dejó de funcionar con WhatsApp Web `2.3000.1047523314` (no existe `window.Store`); la 1.34.7 lo arregló (usa `window.require`). Reescanear el QR **no** lo arregla.
 - Pasó de nuevo el 9-nov-2026 con la 1.34.7 (autentica, nunca `ready`). Sin versión nueva en npm, se fijó la librería al commit `064a3d5` de `main` de wwebjs (incluye el ajuste a `id._serialized` → `id.$1`), instalada por `git+https` — por eso el Dockerfile instala `git`. Volver a una versión de npm en cuanto salga una que funcione.
+- Pasó otra vez el 10-dic-2026: WhatsApp Web `2.3000.1058426373` abre en `/login/` y ya no expone `WAWebSocketModel.Socket.state` → `initialize()` fallaba con `Waiting failed` sin QR (`socketState: null` en el 🩺). Se subió al commit `38eb45b` de `main` ("fix: Socket", usa `WAWebBackendEventBus`), posterior a la 1.34.8 de npm (que es el mismo `064a3d5`).
 - Si WhatsApp pide vincular de nuevo, el log imprime el texto del QR para pegarlo en https://qr.io y escanearlo con el teléfono del club.
+- **Estado y QR sin leer logs**: `GET /test/whatsapp/estado` (admin) devuelve `status` (`starting|qr|authenticated|ready|error|...`), `last_error`, si hay sesión guardada y, si está esperando vincular, el texto del QR. `POST /test/whatsapp/reiniciar` con `{ "borrar_sesion": true }` borra la sesión y fuerza un QR nuevo.
+- Si `initialize()` falla (típico: `auth timeout`), cierra Chromium y reintenta a los 30 s, 2 min y 5 min. El tope de carga de WhatsApp Web es `WHATSAPP_AUTH_TIMEOUT_MS` (default 120 s; el de la librería, 30 s, se quedaba corto en Railway).
+- Para que la sesión sobreviva a los deploys, `WHATSAPP_SESSION_PATH` tiene que apuntar a un **Volume** de Railway; sin volume cada deploy pide QR de nuevo.
 - Para diagnosticar, el servicio registra los errores de la página (`🧩`) y, si no llega a `ready` en 90 s (`WHATSAPP_READY_WATCHDOG_MS`), vuelca versión de WhatsApp Web, de Chromium y qué piezas internas existen (`🩺`). Al conectar deja la versión que funciona (`📦`).
 - Antes de desplegar otra versión de la librería: `npx ts-node scripts/probar-whatsapp.ts`, escaneando con un WhatsApp **personal** (no el del club). Dice si llega a `ready` sin tocar producción.
 

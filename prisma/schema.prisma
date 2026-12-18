@@ -83,6 +83,7 @@ model Player {
   notifications        Notification[]
   achievements         PlayerAchievement[]
   season_standings     SeasonStanding[]
+  master_final_votes   MasterFinalVote[]
 
   @@map("players")
 }
@@ -225,8 +226,28 @@ model MasterMatch {
   player2      Player        @relation("master_player2", fields: [player2_id], references: [id])
   winner       Player?       @relation("master_winner", fields: [winner_id], references: [id])
   reservations Reservation[] @relation("match_reservations")
+  final_votes  MasterFinalVote[]
 
   @@map("master_matches")
+}
+
+/// Votación de favorito para la final del Master: cada socio con sesión elige a
+/// quién ve ganador. Un voto por socio y final (se puede cambiar mientras la
+/// final no se juegue). Solo lo ven los socios con sesión, no el público.
+model MasterFinalVote {
+  id           String   @id @default(uuid())
+  match_id     String
+  voter_id     String
+  voted_for_id String
+  created_at   DateTime @default(now())
+  updated_at   DateTime @updatedAt
+
+  match MasterMatch @relation(fields: [match_id], references: [id], onDelete: Cascade)
+  voter Player      @relation(fields: [voter_id], references: [id], onDelete: Cascade)
+
+  @@unique([match_id, voter_id])
+  @@index([match_id])
+  @@map("master_final_votes")
 }
 
 model Court {
